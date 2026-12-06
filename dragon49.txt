@@ -1,0 +1,2794 @@
+--// DRAGON
+--// ระบบคีย์สไตล์ "Key Verification" (รูปอนิเมะด้านซ้าย) — ต้องใส่คีย์ทุกครั้ง ไม่บันทึกคีย์
+
+local CORRECT_KEY = "462023"
+
+-- ลิงก์รูปอนิเมะ (ใส่ลิงก์ raw ของรูป เช่น GitHub raw / imgur .png)
+-- หรือใส่เป็น "rbxassetid://ไอดีรูป" ก็ได้ ถ้าเว้นว่างจะเป็นพื้นดำเฉยๆ
+local IMAGE_URL = "https://raw.githubusercontent.com/dragon2012y-create/effective-octo-eureka/refs/heads/main/file_0000000024948211ae4abd9ee23ce8ef.png"
+
+-- รูปในปุ่มสี่เหลี่ยมเปิด/ปิดเมนู (อัปรูป DRAGON_button.png ขึ้น GitHub แล้วเอาลิงก์ raw มาใส่)
+-- ถ้าเว้นว่าง จะใช้รูปเดียวกับหน้าคีย์
+local BUTTON_IMAGE_URL = "https://raw.githubusercontent.com/dragon2012y-create/effective-octo-eureka/refs/heads/main/Messenger_creation_A877CE79-963A-42B0-A7AC-BFA4FB135FCC.png"
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
+local camera = workspace.CurrentCamera
+
+--------------------------------------------------
+-- โหลดรูป
+--------------------------------------------------
+local function loadImage(url)
+    if url == "" then return nil end
+    if url:find("^rbxassetid://") then return url end
+    local ok, asset = pcall(function()
+        local data = game:HttpGet(url)
+        local fileName = "DRAGON_" .. (url:match("([^/]+)$") or "keyart.png")
+        writefile(fileName, data)
+        return getcustomasset(fileName)
+    end)
+    return ok and asset or nil
+end
+
+--------------------------------------------------
+-- เปิด/ปิดเมนูด้วยการใช้ 3 นิ้วแตะจอพร้อมกัน
+--   หลังใส่คีย์ถูก เมนูจะถูกซ่อนไว้ก่อน
+--   ใช้ 3 นิ้ว "แตะจอพร้อมกัน" ให้ครบ REQUIRED_TAPS ครั้ง เมนูถึงจะขึ้น
+--   (ทำท่าเดิมอีกครั้งเพื่อซ่อนเมนู)
+--------------------------------------------------
+local REQUIRED_FINGERS = 3     -- จำนวนนิ้วที่ต้องแตะพร้อมกัน
+local REQUIRED_TAPS    = 1     -- แตะครบกี่ครั้งถึงจะเปิด (ใส่ 1 = แตะ 3 นิ้วครั้งเดียวก็เปิด)
+local TAP_GAP          = 1.5   -- เว้นช่วงระหว่างแตะแต่ละครั้งได้ไม่เกินกี่วินาที ไม่งั้นนับใหม่
+
+local UIOpen = false
+local SetUIOpen = function() end
+
+local function SetupFiveFingerToggle(Window)
+    local function setOpen(open)
+        if open == UIOpen then return end
+        UIOpen = open
+        local ok = pcall(function()
+            if open then Window:Open() else Window:Close() end
+        end)
+        if not ok then pcall(function() Window:Toggle() end) end
+    end
+    SetUIOpen = setOpen
+
+    local activeTouches = {}
+    local armed = true      -- true = พร้อมนับครั้งต่อไป (ต้องปล่อยนิ้วก่อนถึงนับใหม่)
+    local tapCount = 0
+    local lastTap = 0
+
+    local function countTouches()
+        local n = 0
+        for input in pairs(activeTouches) do
+            if input.UserInputState == Enum.UserInputState.End
+                or input.UserInputState == Enum.UserInputState.Cancel then
+                activeTouches[input] = nil
+            else
+                n += 1
+            end
+        end
+        return n
+    end
+
+    UserInputService.InputBegan:Connect(function(input)
+        if input.UserInputType ~= Enum.UserInputType.Touch then return end
+        activeTouches[input] = true
+
+        if armed and countTouches() >= REQUIRED_FINGERS then
+            armed = false
+            local now = os.clock()
+            if now - lastTap > TAP_GAP then tapCount = 0 end
+            lastTap = now
+            tapCount += 1
+
+            if tapCount >= REQUIRED_TAPS then
+                tapCount = 0
+                setOpen(not UIOpen)
+            end
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType ~= Enum.UserInputType.Touch then return end
+        activeTouches[input] = nil
+        -- ปล่อยนิ้วจนเหลือน้อยกว่าที่กำหนดแล้ว ถึงนับครั้งต่อไปได้
+        if countTouches() < REQUIRED_FINGERS then
+            armed = true
+        end
+    end)
+
+    -- ถ้าปิดหน้าต่างถาวร (กด X / จุดแดง) ให้หยุดทำงาน
+    pcall(function() Window:OnDestroy(function() SetUIOpen = function() end end) end)
+
+    -- ซ่อนเมนูตั้งแต่เริ่ม รอให้หน้าต่างสร้างเสร็จก่อน
+    UIOpen = true
+    task.delay(0.4, function() setOpen(false) end)
+end
+
+--------------------------------------------------
+-- จุดเขียว / เหลือง / แดง มุมซ้ายล่างของหน้าต่างหลัก
+--   เขียว = ตกแต่ง, เหลือง = ซ่อนเมนู (กดปุ่มสี่เหลี่ยมเพื่อเปิดใหม่), แดง = ปิดสคริปต์
+--------------------------------------------------
+local function findMainFrame(Window)
+    -- วิธีที่ 1: ดึงกรอบหลักจาก WindUI โดยตรง
+    local ok, main = pcall(function() return Window.UIElements.Main end)
+    if ok and typeof(main) == "Instance" then return main end
+
+    -- วิธีที่ 2: หาเฟรมที่ใหญ่ที่สุดใน ScreenGui ของ WindUI
+    local root = (gethui and gethui()) or game:GetService("CoreGui")
+    local best, bestArea = nil, 0
+    for _, g in ipairs(root:GetChildren()) do
+        if g:IsA("ScreenGui") and g.Name:lower():find("wind") then
+            for _, d in ipairs(g:GetDescendants()) do
+                if d:IsA("Frame") or d:IsA("CanvasGroup") or d:IsA("ImageLabel") then
+                    local a = d.AbsoluteSize.X * d.AbsoluteSize.Y
+                    if a > bestArea and d.AbsoluteSize.X < camera.ViewportSize.X * 0.95 then
+                        best, bestArea = d, a
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function AddTrafficDots(Window)
+    task.spawn(function()
+        local main
+        for _ = 1, 30 do              -- รอให้หน้าต่างสร้างเสร็จ (สูงสุด ~3 วินาที)
+            main = findMainFrame(Window)
+            if main then break end
+            task.wait(0.1)
+        end
+        if not main then return end
+
+        local DOT = 13
+        local holder = Instance.new("Frame")
+        holder.Name = "DRAGON_Dots"
+        holder.BackgroundTransparency = 1
+        holder.AnchorPoint = Vector2.new(0, 1)
+        holder.Position = UDim2.new(0, 16, 1, -14)
+        holder.Size = UDim2.fromOffset(DOT * 3 + 8 * 2, DOT)
+        holder.ZIndex = 100
+        holder.Parent = main
+
+        local layout = Instance.new("UIListLayout", holder)
+        layout.FillDirection = Enum.FillDirection.Horizontal
+        layout.Padding = UDim.new(0, 8)
+        layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+        local function dot(order, color, onClick)
+            local b = Instance.new("TextButton")
+            b.LayoutOrder = order
+            b.Size = UDim2.fromOffset(DOT, DOT)
+            b.BackgroundColor3 = color
+            b.BorderSizePixel = 0
+            b.Text = ""
+            b.AutoButtonColor = false
+            b.ZIndex = 101
+            b.Parent = holder
+            Instance.new("UICorner", b).CornerRadius = UDim.new(1, 0)
+            b.MouseEnter:Connect(function()
+                TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = color:Lerp(Color3.new(1, 1, 1), 0.25) }):Play()
+            end)
+            b.MouseLeave:Connect(function()
+                TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = color }):Play()
+            end)
+            if onClick then b.MouseButton1Click:Connect(onClick) end
+        end
+
+        dot(1, Color3.fromRGB(46, 204, 64), nil)                                       -- เขียว
+        dot(2, Color3.fromRGB(245, 190, 40), function() SetUIOpen(false) end)  -- เหลือง
+        dot(3, Color3.fromRGB(240, 75, 70), function() pcall(function() Window:Destroy() end) end)  -- แดง
+    end)
+end
+
+--------------------------------------------------
+-- UI หลัก (เปิดหลังใส่คีย์ถูกเท่านั้น)
+--------------------------------------------------
+local function LoadMainUI()
+    local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+
+    local Window = WindUI:CreateWindow({
+        Title = "DRAGON HUB",                -- ชื่อค่าย (แก้ได้)
+        Icon = loadImage(IMAGE_URL) or "",   -- รูปค่ายมุมซ้ายบน
+        IconSize = 40,
+        Folder = "MyTestHub",
+        Size = UDim2.fromOffset(500, 400),
+        Theme = "Dark",
+    })
+
+    -- ปิดปุ่มเปิดเมนูของ WindUI (ไม่มีปุ่มบนจอ ใช้ 3 นิ้วแตะแทน)
+    pcall(function()
+        Window:EditOpenButton({ Enabled = false })
+    end)
+    SetupFiveFingerToggle(Window)
+    AddTrafficDots(Window)
+
+    --------------------------------------------------
+    -- แท็บด้านซ้าย
+    --------------------------------------------------
+    local MainTab     = Window:Tab({ Title = "หลัก",          Icon = "house" })
+    local VisualTab   = Window:Tab({ Title = "ภาพ",           Icon = "eye" })
+    local MoveTab     = Window:Tab({ Title = "การเคลื่อนไหว", Icon = "move" })
+    local MiscTab     = Window:Tab({ Title = "เบ็ดเตล็ด",     Icon = "layers" })
+    local SettingsTab = Window:Tab({ Title = "การกำหนดค่า",   Icon = "settings" })
+    local InfoTab     = Window:Tab({ Title = "ข้อมูล",         Icon = "info" })
+    local OutfitTab   = Window:Tab({ Title = "ชุดแต่งตัว",     Icon = "shirt" })
+
+    pcall(function() Window:SelectTab(1) end)   -- เปิดมาที่แท็บ "หลัก"
+
+    --------------------------------------------------
+    -- ค่าของแต่ละฟังก์ชัน (เอาไปใช้ตอนเขียนระบบจริง)
+    --------------------------------------------------
+    local Settings = {
+        LootFarm     = false,
+        FarmSpeed    = 40,
+        ReviveFarm   = false,
+        AutoRespawn  = false,
+        AntiTrap     = false,
+        KillerSafety = false,
+        AutoEscape   = false,
+        KillAll      = false,
+        Hitbox       = false,
+        HitboxSize   = 6,
+        PlayerESP    = false,
+        NameESP      = false,
+        ExitESP      = false,
+        LootESP      = false,
+        NoFog        = false,
+        Fullbright   = false,
+    }
+
+    -- เก็บค่าแสงเดิมไว้ เพื่อคืนค่าตอนปิด
+    local OriginalLighting = {
+        FogEnd         = Lighting.FogEnd,
+        FogStart       = Lighting.FogStart,
+        Brightness     = Lighting.Brightness,
+        ClockTime      = Lighting.ClockTime,
+        GlobalShadows  = Lighting.GlobalShadows,
+        Ambient        = Lighting.Ambient,
+        OutdoorAmbient = Lighting.OutdoorAmbient,
+    }
+    local fogAtmospheres = {}   -- เก็บ Atmosphere ที่ซ่อนไว้ (คืนค่าตอนปิด)
+    local lightConn
+
+
+    --------------------------------------------------
+    -- ลอตฟาร์ม: วาปไปเก็บของ
+    --  - ของในเกมคือโมเดลที่มีแท็ก "Loot" และมีพาร์ท "Border"
+    --  - เกมเก็บของเมื่อตัวละครแตะ Border  จึงวาปไปที่ Border
+    --  - ความเร็วฟาร์ม (1-100) ยิ่งสูง ยิ่งเก็บเร็ว
+    --------------------------------------------------
+    local CollectionService = game:GetService("CollectionService")
+    local lootFarmRunning = false
+    local ReviveBusy = false        -- true ตอนรีไวฟ์ฟาร์มกำลังทำงาน (ให้ลอตฟาร์มหยุดรอ)
+    local SafetyBusy = false        -- true ตอนกำลังหลบฆาตกร (ให้ลอตฟาร์มหยุดรอ ไม่ดึงเราออกมา)
+    local StartLootFarm
+
+    local function getRoot()
+        local char = Players.LocalPlayer.Character
+        return char and char:FindFirstChild("HumanoidRootPart")
+    end
+
+    local function canFarm()
+        local lp = Players.LocalPlayer
+        -- เก็บได้เฉพาะตอนเป็นผู้รอดชีวิตและยังไม่หนีออกจากแมพ
+        return lp:GetAttribute("TeamID") == "Survivor"
+            and not lp:GetAttribute("Escaped")
+            and not lp:GetAttribute("Downed")
+    end
+
+    local function getNearestLoot(root)
+        local best, bestDist
+        for _, loot in ipairs(CollectionService:GetTagged("Loot")) do
+            if loot:IsA("Model")
+                and loot:IsDescendantOf(workspace)
+                and not loot:GetAttribute("CollectedLocally") then
+                local border = loot:FindFirstChild("Border")
+                if border and border:IsA("BasePart") then
+                    local d = (border.Position - root.Position).Magnitude
+                    if not bestDist or d < bestDist then
+                        best, bestDist = border, d
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    StartLootFarm = function()
+        if lootFarmRunning then return end
+        lootFarmRunning = true
+
+        task.spawn(function()
+            local originCFrame   -- ตำแหน่งเดิม ไว้วาปกลับตอนปิด
+            while Settings.LootFarm do
+                local root = getRoot()
+                if root and canFarm() and not ReviveBusy and not SafetyBusy then
+                    originCFrame = originCFrame or root.CFrame
+                    local border = getNearestLoot(root)
+                    if border then
+                        pcall(function()
+                            root.CFrame = border.CFrame
+                            -- กันพลาด: สั่งแตะ Border ด้วย (ถ้า executor รองรับ)
+                            if firetouchinterest then
+                                firetouchinterest(root, border, 0)
+                                firetouchinterest(root, border, 1)
+                            end
+                        end)
+                    end
+                end
+                -- ความเร็วฟาร์มสูง = หน่วงสั้น
+                task.wait(math.clamp(2 / (Settings.FarmSpeed or 40), 0.03, 2))
+            end
+
+            -- ปิดฟาร์ม: วาปกลับที่เดิม
+            local root = getRoot()
+            if root and originCFrame then
+                pcall(function() root.CFrame = originCFrame end)
+            end
+            lootFarmRunning = false
+        end)
+    end
+
+
+    --------------------------------------------------
+    -- รีไวฟ์ ฟาร์ม: วาปไปอุ้มผู้รอดชีวิตที่ล้ม -> วาปกลับที่เดิม -> วาง -> ชุบ
+    --  1) วาปไปยืนข้างคนล้ม (เกมให้อุ้มได้ในระยะ PICK_UP_DISTANCE = 7 studs)
+    --  2) ส่ง "PickUpPlayer" ผ่านโมดูล Network ของเกม (เหมือนกดปุ่ม Carry) จนอุ้มติด
+    --  3) วาปกลับจุดเดิมที่เรายืนอยู่ก่อนไปรับ
+    --  4) ส่ง "StopHolding" วางคนล้มลง (เหมือนกดปุ่ม Drop)
+    --  5) ยืนอยู่ข้าง ๆ ให้เกมชุบอัตโนมัติ (ระยะไม่เกิน SURVIVOR_REVIVE_DISTANCE = 10 studs)
+    --  - ฆาตกรฟันคนล้มแล้วยังยืนติดอยู่ (ใกล้กว่า KILLER_SAFE_DISTANCE) จะยังไม่วาปไป
+    --    พอฆาตกรเดินออกห่างเกินระยะนั้น จะวาปไปอุ้มทันที
+    --  - ถ้าฆาตกรวิ่งเข้าใกล้ตัวเรา (KILLER_RETREAT_DISTANCE) จะเลิกรอบนั้นทันที
+    --------------------------------------------------
+    local KILLER_SAFE_DISTANCE    = 14   -- ฆาตกรยังยืนติดคนล้ม (ใกล้กว่านี้) = ยังไม่วาปไป พอเดินออกห่างเกินนี้ รีบวาปไปอุ้มทันที
+    local KILLER_RETREAT_DISTANCE = 10   -- ระหว่างอุ้ม/ชุบ ฆาตกรวิ่งกลับมาใกล้เราเกินนี้ = เลิกรอบนั้น
+    local REVIVE_STAND_DISTANCE   = 3    -- ยืนห่างคนล้มกี่ studs
+    local REVIVE_TIMEOUT          = 15   -- ชุบนานเกินกี่วินาทีให้เลิก
+    local SKIP_COOLDOWN           = 3    -- คนที่ถูกข้าม (ฆาตกรมา/อุ้มไม่ติด) พักกี่วินาทีก่อนลองใหม่
+    local reviveFarmRunning = false
+    local reviveSkip = {}                -- [Player] = เวลาที่ลองใหม่ได้
+
+    local function isKiller(p)
+        return p:GetAttribute("TeamID") == "Killer"
+            or (p.Team ~= nil and p.Team.Name == "Killer")
+    end
+
+    local function killerNear(pos, dist)
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= Players.LocalPlayer and isKiller(p) then
+                local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                if hrp and (hrp.Position - pos).Magnitude <= dist then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    local function findDownedSurvivor(myPos)
+        local best, bestDist
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= Players.LocalPlayer
+                and p:GetAttribute("TeamID") == "Survivor"
+                and p:GetAttribute("Downed")
+                and not p:GetAttribute("HeldByPlayer")
+                and not p:GetAttribute("Escaped")
+                and (reviveSkip[p] or 0) <= os.clock() then
+                local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                if hrp and not killerNear(hrp.Position, KILLER_SAFE_DISTANCE) then
+                    local d = (hrp.Position - myPos).Magnitude
+                    if not bestDist or d < bestDist then
+                        best, bestDist = p, d
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    local PICKUP_STAND_DISTANCE = 3     -- ยืนห่างคนล้มกี่ studs ตอนไปอุ้ม
+    local PICKUP_TIMEOUT        = 5     -- อุ้มไม่ติดเกินกี่วินาทีให้เลิก
+    local PICKUP_RETRY_DELAY    = 0.5   -- ส่งคำสั่งอุ้มซ้ำทุกกี่วินาที
+    local DROP_TIMEOUT          = 3     -- วางไม่ลงเกินกี่วินาทีให้เลิกรอ
+
+    -- เรียก Network:FireServer ของเกม (โมดูลเดียวกับที่ปุ่ม Carry/Drop ใช้)
+    local networkModule
+    local function fireNetwork(name)
+        if not networkModule then
+            local ok, mod = pcall(function()
+                local load = game:GetService("ReplicatedStorage"):WaitForChild("Load", 5)
+                return require(load)("Network")
+            end)
+            if ok then networkModule = mod end
+        end
+        if not networkModule then return false end
+        return pcall(function() networkModule:FireServer(name) end)
+    end
+
+    local function teleportTo(cf)
+        local r = getRoot()
+        if r then pcall(function() r.CFrame = cf end) end
+    end
+
+    local function targetRoot(target)
+        return target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+    end
+
+    local function StartReviveFarm()
+        if reviveFarmRunning then return end
+        reviveFarmRunning = true
+
+        task.spawn(function()
+            local lp = Players.LocalPlayer
+            while Settings.ReviveFarm do
+                local root = getRoot()
+                if root and canFarm() and not lp:GetAttribute("HoldingPlayer") then
+                    local target = findDownedSurvivor(root.Position)
+                    if target then
+                        ReviveBusy = true
+                        local origin = root.CFrame   -- ที่เดิมของเรา ไว้วาปกลับ
+                        local failed = false
+
+                        if not targetRoot(target) then
+                            failed = true
+                        else
+                            -- 1) วาปไปหาคนล้ม
+                            teleportTo(targetRoot(target).CFrame * CFrame.new(0, 0, PICKUP_STAND_DISTANCE))
+
+                            -- 2) อุ้ม (ส่งซ้ำจนกว่าจะอุ้มติด)
+                            local carried = false
+                            local startT, lastFire = os.clock(), 0
+                            while Settings.ReviveFarm do
+                                local r, tr = getRoot(), targetRoot(target)
+                                if not r or not tr or not canFarm() then break end
+                                if lp:GetAttribute("HoldingPlayer") then carried = true break end
+                                if not target:GetAttribute("Downed") then break end   -- มีคนชุบไปก่อนแล้ว
+                                if killerNear(r.Position, KILLER_RETREAT_DISTANCE) then failed = true break end
+                                if os.clock() - startT > PICKUP_TIMEOUT then failed = true break end
+                                if (r.Position - tr.Position).Magnitude > 5 then
+                                    teleportTo(tr.CFrame * CFrame.new(0, 0, PICKUP_STAND_DISTANCE))
+                                end
+                                if os.clock() - lastFire >= PICKUP_RETRY_DELAY then
+                                    lastFire = os.clock()
+                                    if not fireNetwork("PickUpPlayer") then failed = true break end
+                                end
+                                task.wait(0.1)
+                            end
+
+                            -- 3) วาปกลับที่เดิม
+                            teleportTo(origin)
+
+                            if carried then
+                                task.wait(0.4)   -- ให้เซิร์ฟเวอร์ซิงก์ตำแหน่งก่อนวาง
+
+                                -- 4) วางผู้เล่นลง
+                                local dropT = os.clock()
+                                while lp:GetAttribute("HoldingPlayer") and os.clock() - dropT < DROP_TIMEOUT do
+                                    fireNetwork("StopHolding")
+                                    task.wait(0.3)
+                                end
+
+                                -- 5) ยืนข้าง ๆ ให้เกมชุบอัตโนมัติ จนเขาลุก
+                                local reviveT = os.clock()
+                                while Settings.ReviveFarm and target:GetAttribute("Downed") do
+                                    local r, tr = getRoot(), targetRoot(target)
+                                    if not r or not tr or not canFarm() then break end
+                                    if killerNear(r.Position, KILLER_RETREAT_DISTANCE) then failed = true break end
+                                    if os.clock() - reviveT > REVIVE_TIMEOUT then failed = true break end
+                                    if (r.Position - tr.Position).Magnitude > 7 then
+                                        teleportTo(tr.CFrame * CFrame.new(0, 0, REVIVE_STAND_DISTANCE))
+                                    end
+                                    task.wait(0.1)
+                                end
+                            end
+                        end
+
+                        -- กันค้าง: ถ้ายังอุ้มอยู่ (เช่น ปิดฟังก์ชันกลางทาง) ให้วางลง
+                        if lp:GetAttribute("HoldingPlayer") then
+                            fireNetwork("StopHolding")
+                        end
+                        if failed then reviveSkip[target] = os.clock() + SKIP_COOLDOWN end
+                        ReviveBusy = false
+                    end
+                end
+                task.wait(math.clamp(2 / (Settings.FarmSpeed or 40), 0.05, 1))   -- เช็กถี่ขึ้น จะได้ไปอุ้มทันทีที่ฆาตกรเดินออก
+            end
+            ReviveBusy = false
+            reviveFarmRunning = false
+        end)
+    end
+
+    --------------------------------------------------
+    -- แท็บ "หลัก"
+    --------------------------------------------------
+    MainTab:Toggle({
+        Title = "ลอตฟาร์ม",
+        Desc = "ระบบจะเก็บไอเทมที่ได้มาโดยรอบแผนที่โดยอัตโนมัติ",
+        Default = false,
+        Callback = function(state)
+            Settings.LootFarm = state
+            if state then
+                StartLootFarm()
+            end
+        end,
+    })
+
+    MainTab:Slider({
+        Title = "ความเร็วฟาร์ม",
+        Step = 1,
+        Value = { Min = 1, Max = 100, Default = 40 },
+        Callback = function(value)
+            Settings.FarmSpeed = tonumber(value) or 40
+        end,
+    })
+
+    MainTab:Toggle({
+        Title = "รีไวฟ์ ฟาร์ม",
+        Desc = "วาปไปอุ้มผู้รอดชีวิตที่ล้ม วาปกลับที่เดิม แล้ววางและชุบโดยอัตโนมัติ",
+        Default = false,
+        Callback = function(state)
+            Settings.ReviveFarm = state
+            if state then
+                StartReviveFarm()
+            end
+        end,
+    })
+
+    --------------------------------------------------
+    -- ฟื้นคืนชีพอัตโนมัติ: ตอนเราล้ม วาปไปหาผู้รอดชีวิตที่ "ไกลที่สุด" เพื่อให้เขามาชุบ
+    --  - เลือกเฉพาะผู้รอดชีวิตที่ยังไม่ล้ม และยังไม่หนีออกจากแมพ
+    --  - วาปครั้งเดียวต่อการล้มหนึ่งครั้ง (ลุกขึ้นแล้วล้มใหม่ = วาปใหม่)
+    --------------------------------------------------
+    local autoRespawnRunning = false
+
+    local function findFarthestSurvivor(myPos)
+        local best, bestDist
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= Players.LocalPlayer
+                and p:GetAttribute("TeamID") == "Survivor"
+                and not p:GetAttribute("Downed")
+                and not p:GetAttribute("Escaped") then
+                local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local d = (hrp.Position - myPos).Magnitude
+                    if not bestDist or d > bestDist then   -- ไกลที่สุด
+                        best, bestDist = hrp, d
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    local function StartAutoRespawn()
+        if autoRespawnRunning then return end
+        autoRespawnRunning = true
+        task.spawn(function()
+            local lp = Players.LocalPlayer
+            local teleported = false   -- วาปไปแล้วในรอบที่ล้มนี้
+            while Settings.AutoRespawn do
+                if lp:GetAttribute("Downed") then
+                    if not teleported then
+                        local root = getRoot()
+                        if root then
+                            local target = findFarthestSurvivor(root.Position)
+                            if target then
+                                root.CFrame = target.CFrame * CFrame.new(0, 0, REVIVE_STAND_DISTANCE)
+                                teleported = true
+                            end
+                        end
+                    end
+                else
+                    teleported = false
+                end
+                task.wait(0.25)
+            end
+            autoRespawnRunning = false
+        end)
+    end
+
+    MainTab:Toggle({
+        Title = "ฟื้นคืนชีพอัตโนมัติ",
+        Desc = "เมื่อคุณถูกโจมตีจนล้มลง ระบบจะเทเลพอร์ตไปยังผู้รอดชีวิตที่อยู่ไกลที่สุดโดยอัตโนมัติ",
+        Default = false,
+        Callback = function(state)
+            Settings.AutoRespawn = state
+            if state then
+                StartAutoRespawn()
+            end
+        end,
+    })
+
+    --------------------------------------------------
+    -- ต่อต้านกับดัก
+    --  1) กับดักของฆาตกรเป็นโมเดลที่มีแท็ก "<ชื่อเรา>WorldNotification" และ Attribute Type = "Trap"
+    --     จึงลบ (Destroy) ฝั่งเราทิ้งทุกอัน รวมถึงอันที่เพิ่งวาง
+    --  2) ถ้าเผลอติดกับดักแล้ว (Attribute "IsTrapped" ของเรา) ส่ง BreakFree ให้เซิร์ฟเวอร์ทันที
+    --     ซึ่งเป็นสิ่งเดียวกับที่เกมส่งตอนกดหลุดครบ 100%
+    --  หมายเหตุ: กับดักถูกสร้างจากเซิร์ฟเวอร์ การลบฝั่งเราคือลบเฉพาะที่เห็นในเครื่องเรา
+    --  ถ้าเซิร์ฟเวอร์ยังตรวจว่าเหยียบอยู่ ข้อ 2 จะช่วยให้หลุดทันที
+    --------------------------------------------------
+    local antiTrapRunning = false
+    local antiTrapConn
+
+    local function removeTraps()
+        local tag = Players.LocalPlayer.Name .. "WorldNotification"
+        for _, obj in ipairs(CollectionService:GetTagged(tag)) do
+            if obj:GetAttribute("Type") == "Trap" then
+                pcall(function() obj:Destroy() end)
+            end
+        end
+    end
+
+    local function breakFree()
+        local remote = game:GetService("ReplicatedStorage"):FindFirstChild("BreakFree")
+        if remote and remote:IsA("RemoteEvent") then
+            remote:FireServer()
+        end
+    end
+
+    local function StartAntiTrap()
+        if antiTrapRunning then return end
+        antiTrapRunning = true
+        local lp = Players.LocalPlayer
+
+        -- หลุดจากกับดักทันทีที่ติด
+        antiTrapConn = lp:GetAttributeChangedSignal("IsTrapped"):Connect(function()
+            if Settings.AntiTrap and lp:GetAttribute("IsTrapped") then
+                breakFree()
+            end
+        end)
+
+        task.spawn(function()
+            while Settings.AntiTrap do
+                removeTraps()
+                -- ถ้ายังติดอยู่ ลองส่งซ้ำเป็นระยะ
+                if lp:GetAttribute("IsTrapped") then
+                    breakFree()
+                end
+                task.wait(0.4)
+            end
+            if antiTrapConn then
+                antiTrapConn:Disconnect()
+                antiTrapConn = nil
+            end
+            antiTrapRunning = false
+        end)
+    end
+
+    MainTab:Toggle({
+        Title = "ต่อต้านกับดัก",
+        Desc = "ลบกับดักออกจากเกม และหลุดจากกับดักอัตโนมัติ",
+        Default = false,
+        Callback = function(state)
+            Settings.AntiTrap = state
+            if state then
+                StartAntiTrap()
+            end
+        end,
+    })
+
+    --------------------------------------------------
+    -- ความปลอดภัยของนักฆ่า: หลบฆาตกร
+    --  - ฆาตกร = ผู้เล่นที่ Attribute "TeamID" == "Killer"
+    --  - ตู้ล็อกเกอร์ = โมเดลแท็ก "Locker" ว่างเมื่อ Attribute "Occupant" เป็น ""
+    --    (เมื่อเราเข้า Occupant / HidingPlayer จะเป็นชื่อเรา)
+    --  - ถ้าไม่มีตู้ว่างที่ปลอดภัย จะวาปไปอยู่ใกล้ผู้รอดชีวิตคนอื่นที่ไกลฆาตกรที่สุด (ที่เดินได้จริงแน่นอน)
+    --------------------------------------------------
+    local KILLER_DANGER_DIST  = 45    -- ฆาตกรเข้าใกล้กว่านี้ (studs) ให้เริ่มหลบ
+    local KILLER_RELEASE_DIST = 90    -- ฆาตกรไกลกว่านี้ถือว่าปลอดภัย เลิกหลบ
+    local LOCKER_MAX_DIST     = 300   -- หาตู้ในรัศมีนี้ (วาปได้ทันที จึงหาไกลได้)
+    local LOCKER_MIN_KILLER   = 60    -- ตู้ที่เลือกต้องอยู่ห่างฆาตกรอย่างน้อยกี่ studs
+    local LOCKER_MIN_KILLER_2 = 35    -- ถ้าไม่มีตู้ห่าง 60 เลย ยอมลดเหลือเท่านี้ (ต่ำกว่านี้ไม่เอา)
+    local lockerFail = {}             -- [ตู้] = เวลาที่ลองใหม่ได้ (ตู้ที่เข้าไม่ติดพักไว้ก่อน)
+    local HIDE_SCAN_RADIUS    = 80    -- สแกนหาซอกมุมในรัศมีนี้
+    local HIDE_MIN_WALLS      = 4     -- ซอกต้องมีกำแพงอย่างน้อยกี่ทิศ (จาก 8 ทิศ)
+
+    local safetyRunning = false
+    local hideMode = nil              -- nil / "locker" / "corner"
+    local hideLocker = nil
+    local hideSpot = nil
+
+    local WALL_DIRS = {}
+    for i = 0, 7 do
+        local a = math.rad(i * 45)
+        WALL_DIRS[#WALL_DIRS + 1] = Vector3.new(math.cos(a), 0, math.sin(a))
+    end
+
+    local function getNearestKiller()
+        local root = getRoot()
+        if not root then return nil end
+        local best, bestDist
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= Players.LocalPlayer and p:GetAttribute("TeamID") == "Killer" then
+                local r = targetRoot(p)
+                if r then
+                    local d = (r.Position - root.Position).Magnitude
+                    if not bestDist or d < bestDist then
+                        best, bestDist = r, d
+                    end
+                end
+            end
+        end
+        return best, bestDist
+    end
+
+    -- ตู้ว่าง: เลือกตู้ที่ "ไกลฆาตกร" เป็นหลัก (ไม่เอาตู้ข้างฆาตกร) รองลงมาคือไม่ไกลเราเกินไป
+    local function getFreeLockers(root, killerRoot)
+        local function collect(minKillerDist)
+            local list = {}
+            for _, locker in ipairs(CollectionService:GetTagged("Locker")) do
+                if locker:IsDescendantOf(workspace) and locker:IsA("Model")
+                    and (lockerFail[locker] or 0) <= os.clock() then
+                    local occ = locker:GetAttribute("Occupant")
+                    local hid = locker:GetAttribute("HidingPlayer")
+                    if (occ == nil or occ == "") and (hid == nil or hid == "") then
+                        local pos = locker:GetPivot().Position
+                        local d = (pos - root.Position).Magnitude
+                        local dk = killerRoot and (pos - killerRoot.Position).Magnitude or math.huge
+                        if d <= LOCKER_MAX_DIST and dk >= minKillerDist then
+                            -- ยิ่งไกลฆาตกรยิ่งดี ยิ่งใกล้เราเล็กน้อยก็ดี
+                            local dkScore = math.min(dk, 250)
+                            list[#list + 1] = { locker = locker, dist = d, score = dkScore - d * 0.25 }
+                        end
+                    end
+                end
+            end
+            table.sort(list, function(a, b) return a.score > b.score end)
+            return list
+        end
+
+        local list = collect(LOCKER_MIN_KILLER)
+        if #list == 0 then
+            list = collect(LOCKER_MIN_KILLER_2)
+        end
+        return list
+    end
+
+    local function isInLocker(locker)
+        local name = Players.LocalPlayer.Name
+        return locker:GetAttribute("Occupant") == name
+            or locker:GetAttribute("HidingPlayer") == name
+    end
+
+    local function promptWorldPos(prompt, locker)
+        local par = prompt.Parent
+        if par and par:IsA("BasePart") then return par.Position end
+        if par and par:IsA("Attachment") then return par.WorldPosition end
+        return locker:GetPivot().Position
+    end
+
+    -- กดปุ่มเข้าตู้ให้ติด: ตัดเวลากดค้าง / ไม่ต้องมองเห็น / ขยายระยะกด
+    local function triggerPrompt(prompt)
+        pcall(function()
+            prompt.HoldDuration = 0
+            prompt.RequiresLineOfSight = false
+            if prompt.MaxActivationDistance < 20 then
+                prompt.MaxActivationDistance = 20
+            end
+        end)
+        if fireproximityprompt then
+            pcall(fireproximityprompt, prompt)
+        else
+            -- executor ไม่มี fireproximityprompt: ใช้วิธีจำลองกดค้างของ ProximityPrompt แทน
+            pcall(function()
+                prompt:InputHoldBegin()
+                task.wait(0.05)
+                prompt:InputHoldEnd()
+            end)
+        end
+    end
+
+    -- ยืนหน้าตู้ (ไม่วาปเข้าไปในตัวตู้ เพราะข้างในมีพื้นที่ชนของตู้สำหรับคนที่ไม่ได้อยู่ในตู้
+    -- ทำให้ตัวละครบัค/กระเด็น) เลือกด้านที่ใกล้ปุ่มของตู้ที่สุด ซึ่งก็คือด้านประตู
+    local function lockerFrontCFrame(locker, prompt)
+        local pivot = locker:GetPivot()
+        local promptPos = promptWorldPos(prompt, locker)
+        local best, bestD
+        for _, dir in ipairs({ pivot.LookVector, -pivot.LookVector, pivot.RightVector, -pivot.RightVector }) do
+            local flat = Vector3.new(dir.X, 0, dir.Z)
+            if flat.Magnitude > 0.1 then
+                local pos = pivot.Position + flat.Unit * 4
+                local d = (pos - promptPos).Magnitude
+                if not bestD or d < bestD then
+                    best, bestD = pos, d
+                end
+            end
+        end
+        local pos = best or promptPos
+        return CFrame.lookAt(pos, Vector3.new(pivot.Position.X, pos.Y, pivot.Position.Z))
+    end
+
+    local function tryEnterLocker(locker)
+        local root = getRoot()
+        if not root then return false end
+
+        local prompt = locker:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if not prompt then
+            lockerFail[locker] = os.clock() + 30
+            return false
+        end
+
+        -- วาปไปที่ปุ่มของตู้ แล้วกดซ้ำจนเข้าตู้ติด (สูงสุดประมาณ 0.7 วิ)
+        teleportTo(lockerFrontCFrame(locker, prompt))
+        for _ = 1, 6 do
+            triggerPrompt(prompt)
+            task.wait(0.12)
+            if isInLocker(locker) then return true end
+        end
+
+        lockerFail[locker] = os.clock() + 15   -- ตู้นี้เข้าไม่ติด พักไว้ก่อน
+        return false
+    end
+
+    -- หาที่หลบแบบปลอดภัย: วาปไปอยู่ใกล้ "ผู้รอดชีวิตคนอื่นที่ไกลฆาตกรที่สุด"
+    -- (ตำแหน่งของผู้เล่นคนอื่นเป็นพื้นที่เดินได้จริงเสมอ จึงไม่เสี่ยงวาปเข้าไปในกำแพง/หินหรือหลุดแมพ
+    --  เหมือนการสแกนหาซอกมุมแบบเดิมที่ทำให้กล้องเข้าไปอยู่ในก้อนหิน)
+    local function findHidingSpot(root, killerRoot)
+        local lp = Players.LocalPlayer
+        local best, bestDist
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= lp
+                and p:GetAttribute("TeamID") == "Survivor"
+                and not p:GetAttribute("Downed")
+                and not p:GetAttribute("Escaped") then
+                local r = targetRoot(p)
+                if r then
+                    local dk = killerRoot and (r.Position - killerRoot.Position).Magnitude or 100
+                    if dk > KILLER_DANGER_DIST and (not bestDist or dk > bestDist) then
+                        best, bestDist = r, dk
+                    end
+                end
+            end
+        end
+        if best then
+            return best.Position + Vector3.new(0, 2, 0)
+        end
+        return nil
+    end
+
+    local function hideFromKiller(killerRoot)
+        local root = getRoot()
+        if not root then return end
+
+        -- 1) ลองเข้าตู้ล็อกเกอร์ก่อน (ลองสูงสุด 3 ตู้ที่ใกล้ที่สุด)
+        local lockers = getFreeLockers(root, killerRoot)
+        for i = 1, math.min(3, #lockers) do
+            if tryEnterLocker(lockers[i].locker) then
+                hideMode, hideLocker, hideSpot = "locker", lockers[i].locker, nil
+                return
+            end
+        end
+
+        -- 2) ไม่มีตู้ให้เข้า -> วาปไปแอบซอกมุมแคบ
+        root = getRoot()
+        if not root then return end
+        local spot = findHidingSpot(root, killerRoot)
+        if spot then
+            teleportTo(CFrame.new(spot))
+            hideMode, hideLocker, hideSpot = "corner", nil, spot
+        end
+    end
+
+    local function StartKillerSafety()
+        if safetyRunning then return end
+        safetyRunning = true
+
+        task.spawn(function()
+            while Settings.KillerSafety do
+                if canFarm() then
+                    local killerRoot, dist = getNearestKiller()
+
+                    if hideMode == nil then
+                        if killerRoot and dist < KILLER_DANGER_DIST then
+                            SafetyBusy = true
+                            hideFromKiller(killerRoot)
+                            if hideMode == nil then
+                                SafetyBusy = false   -- หาที่หลบไม่ได้ ปล่อยให้ฟังก์ชันอื่นทำงานต่อ
+                                task.wait(1)         -- กันสแกนถี่เกินไป
+                            end
+                        end
+                    else
+                        local root = getRoot()
+                        if not killerRoot or dist > KILLER_RELEASE_DIST then
+                            -- ฆาตกรไปไกลแล้ว เลิกหลบ
+                            hideMode, hideLocker, hideSpot = nil, nil, nil
+                            SafetyBusy = false
+                        elseif hideMode == "locker" and hideLocker and not isInLocker(hideLocker) then
+                            -- โดนเตะออกจากตู้ -> หลบใหม่
+                            hideMode, hideLocker, hideSpot = nil, nil, nil
+                        elseif hideMode == "corner" and root then
+                            -- ฆาตกรตามมาใกล้ตัวเราอีก -> หาที่ใหม่ (ไม่วาปดึงกลับไปจุดเดิมซ้ำ ๆ แล้ว)
+                            if (killerRoot.Position - root.Position).Magnitude < KILLER_DANGER_DIST then
+                                hideMode, hideLocker, hideSpot = nil, nil, nil
+                                task.wait(0.75)   -- กันวาปถี่เกินไป
+                            end
+                        end
+                    end
+                else
+                    if hideMode ~= nil or SafetyBusy then
+                        hideMode, hideLocker, hideSpot = nil, nil, nil
+                        SafetyBusy = false
+                    end
+                end
+                task.wait(0.25)
+            end
+            hideMode, hideLocker, hideSpot = nil, nil, nil
+            SafetyBusy = false
+            safetyRunning = false
+        end)
+    end
+
+    MainTab:Toggle({
+        Title = "ความปลอดภัยของนักฆ่า",
+        Desc = "หลบเข้าตู้ล็อกเกอร์ที่ไกลจากฆาตกรเมื่อฆาตกรอยู่ใกล้ (ไม่มีตู้จะไปอยู่ใกล้ผู้รอดชีวิตที่ไกลฆาตกรแทน)",
+        Default = false,
+        Callback = function(state)
+            Settings.KillerSafety = state
+            if state then
+                StartKillerSafety()
+            end
+        end,
+    })
+
+    --------------------------------------------------
+    -- หนีอัตโนมัติ: บินไปที่ประตูทางออกเมื่อประตูเปิด
+    --  - ทางออกคือโมเดลที่มีแท็ก "Exit" มีพาร์ท "Trigger"
+    --  - ประตูเปิดเมื่อโมเดลมี Attribute "Open" = true
+    --  - เกมนับว่าหนีสำเร็จเมื่อ HumanoidRootPart แตะ Trigger (ห่างไม่เกิน 12 studs)
+    --------------------------------------------------
+    local autoEscapeRunning = false
+
+    local function getOpenExit()
+        local root = getRoot()
+        local best, bestDist
+        for _, exit in ipairs(CollectionService:GetTagged("Exit")) do
+            if exit:IsDescendantOf(workspace) and exit:GetAttribute("Open") then
+                local trigger = exit:FindFirstChild("Trigger")
+                if trigger and trigger:IsA("BasePart") then
+                    -- ถ้ามีหลายทางออกที่เปิด เลือกอันที่ใกล้ที่สุด
+                    local d = root and (trigger.Position - root.Position).Magnitude or 0
+                    if not bestDist or d < bestDist then
+                        best, bestDist = trigger, d
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    local function StartAutoEscape()
+        if autoEscapeRunning then return end
+        autoEscapeRunning = true
+
+        task.spawn(function()
+            while Settings.AutoEscape do
+                -- ทำเฉพาะตอนเป็นผู้รอดชีวิต ยังไม่ล้ม ยังไม่หนี และรีไวฟ์ฟาร์มไม่ได้ทำงานอยู่
+                if canFarm() and not ReviveBusy then
+                    local root = getRoot()
+                    local trigger = getOpenExit()
+                    if root and trigger then
+                        -- วาปไปทับ Trigger (ยกสูงขึ้นนิดหน่อยกันติดพื้น)
+                        root.CFrame = trigger.CFrame + Vector3.new(0, 3, 0)
+                        -- ย้ำการแตะ เผื่อเกมไม่จับจากการวาปอย่างเดียว
+                        if firetouchinterest then
+                            pcall(function()
+                                firetouchinterest(root, trigger, 0)
+                                firetouchinterest(root, trigger, 1)
+                            end)
+                        end
+                    end
+                end
+                task.wait(0.25)
+            end
+            autoEscapeRunning = false
+        end)
+    end
+
+    MainTab:Toggle({
+        Title = "หนีอัตโนมัติ",
+        Desc = "ทางออกจะเปิดโดยอัตโนมัติเมื่อทางออกเปิดอยู่",
+        Default = false,
+        Callback = function(state)
+            Settings.AutoEscape = state
+            if state then
+                StartAutoEscape()
+            end
+        end,
+    })
+
+    --------------------------------------------------
+    -- หมวด "ของนักฆ่า"
+    --------------------------------------------------
+    MainTab:Section({ Title = "ของนักฆ่า" })
+
+    --------------------------------------------------
+    -- ฆ่าทุกคน (ใช้ได้เฉพาะตอนเป็นฆาตกร)
+    --  - ฝั่งไคลเอนต์ย้ายตัวผู้เล่นคนอื่นมาหาเราไม่ได้ (เซิร์ฟเวอร์คุมตำแหน่งของเขา)
+    --    จึงทำกลับด้าน: วาปตัวเราไปยืนติดหลังผู้รอดชีวิตทีละคน หันหน้าเข้าหา แล้วฟัน
+    --  - ฟันด้วยการยิง KnifeSlashEvent ของมีดที่ถืออยู่ (ตัวเดียวกับที่ปุ่มโจมตีใช้)
+    --    ห่างกัน 0.35 วิ (เกมกันฟันรัวที่ 0.3 วิ)
+    --  - ฟันจนคนนั้นล้ม (Downed) แล้วไปคนถัดไป เลือกคนที่ใกล้ที่สุดก่อน
+    --  - ถ้าฟันไม่ติดเกิน 4 วิ จะข้ามคนนั้น 6 วิแล้วไปคนอื่น (กันค้าง)
+    --  - ถ้ามีคนมาชุบจนลุก ระบบจะวนกลับไปฟันซ้ำเอง / ไม่มีเป้าหมายแล้วจะวาปกลับที่เดิม
+    --  ครอบด้วย do...end เพื่อไม่ให้ตัวแปรเกินลิมิตของสคริปต์
+    --------------------------------------------------
+    do
+        local KILL_STAND_DISTANCE = 3      -- ยืนห่างเป้าหมายกี่ studs
+        local KILL_TARGET_TIMEOUT = 4      -- ฟันคนเดียวนานเกินกี่วินาทีให้ข้าม
+        local KILL_SLASH_INTERVAL = 0.35   -- เว้นช่วงระหว่างฟัน
+        local KILL_SKIP_COOLDOWN  = 6      -- คนที่ถูกข้ามพักกี่วินาที
+        local killAllRunning = false
+        local killSkip = {}                -- [Player] = เวลาที่ลองใหม่ได้
+
+        local function kaRoot(p)
+            local c = p and p.Character
+            return c and c:FindFirstChild("HumanoidRootPart")
+        end
+
+        local function kaKnifeEvent()
+            local c = Players.LocalPlayer.Character
+            local knife = c and c:FindFirstChild("Knife")
+            return knife and knife:FindFirstChild("KnifeSlashEvent")
+        end
+
+        local function kaValidVictim(p)
+            return p ~= Players.LocalPlayer
+                and p:GetAttribute("TeamID") == "Survivor"
+                and not p:GetAttribute("Downed")
+                and not p:GetAttribute("Escaped")
+                and kaRoot(p) ~= nil
+        end
+
+        local function kaNextVictim(myPos)
+            local best, bestDist
+            for _, p in ipairs(Players:GetPlayers()) do
+                if kaValidVictim(p) and (killSkip[p] or 0) <= os.clock() then
+                    local d = (kaRoot(p).Position - myPos).Magnitude
+                    if not bestDist or d < bestDist then
+                        best, bestDist = p, d
+                    end
+                end
+            end
+            return best
+        end
+
+        -- ยืนด้านหลังเป้าหมาย หันหน้าเข้าหา
+        local function kaStandBehind(root, tRoot)
+            local pos = tRoot.Position - tRoot.CFrame.LookVector * KILL_STAND_DISTANCE
+            local look = Vector3.new(tRoot.Position.X, pos.Y, tRoot.Position.Z)
+            pcall(function()
+                root.CFrame = CFrame.lookAt(pos, look)
+                root.AssemblyLinearVelocity = Vector3.zero
+            end)
+        end
+
+        local function StartKillAll()
+            if killAllRunning then return end
+            killAllRunning = true
+
+            task.spawn(function()
+                local lp = Players.LocalPlayer
+                local origin   -- จุดเดิมของเรา ไว้วาปกลับตอนจบ
+
+                while Settings.KillAll do
+                    local root = getRoot()
+                    if root and isKiller(lp) and kaKnifeEvent() then
+                        local victim = kaNextVictim(root.Position)
+                        if victim then
+                            origin = origin or root.CFrame
+                            local startT, lastSlash = os.clock(), 0
+
+                            while Settings.KillAll do
+                                local r, tr = getRoot(), kaRoot(victim)
+                                local ev = kaKnifeEvent()
+                                if not r or not tr or not ev or not isKiller(lp) then break end
+
+                                -- ล้มแล้ว / หนีออกแล้ว / ออกจากทีมผู้รอดชีวิต = จบคนนี้
+                                if not kaValidVictim(victim) then break end
+
+                                if os.clock() - startT > KILL_TARGET_TIMEOUT then
+                                    killSkip[victim] = os.clock() + KILL_SKIP_COOLDOWN
+                                    break
+                                end
+
+                                kaStandBehind(r, tr)
+
+                                if os.clock() - lastSlash >= KILL_SLASH_INTERVAL then
+                                    lastSlash = os.clock()
+                                    pcall(function() ev:FireServer() end)
+                                end
+                                task.wait()
+                            end
+                        else
+                            -- ไม่มีเป้าหมายแล้ว: กลับจุดเดิมแล้วรอ
+                            if origin then
+                                pcall(function() root.CFrame = origin end)
+                                origin = nil
+                            end
+                            task.wait(0.5)
+                        end
+                    else
+                        task.wait(0.5)   -- ยังไม่ได้เป็นฆาตกร / ยังไม่ได้ถือมีด
+                    end
+                end
+
+                -- ปิดฟังก์ชัน: กลับจุดเดิม
+                local root = getRoot()
+                if root and origin then
+                    pcall(function() root.CFrame = origin end)
+                end
+                killAllRunning = false
+            end)
+        end
+
+        MainTab:Toggle({
+            Title = "ฆ่าทุกคน",
+            Desc = "วาปไปฟันผู้รอดชีวิตทุกคนจนล้มโดยอัตโนมัติ (เฉพาะฆาตกร)",
+            Default = false,
+            Callback = function(state)
+                Settings.KillAll = state
+                if state then
+                    StartKillAll()
+                end
+            end,
+        })
+    end
+
+    --------------------------------------------------
+    -- ฮิตบ็อกซ์ (ใช้ตอนเป็นฆาตกร): ขยาย HumanoidRootPart ของผู้รอดชีวิตให้ใหญ่ขึ้น
+    --  - ขนาดตามสไลด์เดอร์ "ขนาดฮิตบ็อกซ์" (1-20 studs) ปรับได้ตลอดตอนเปิดอยู่
+    --  - ขยายเฉพาะผู้รอดชีวิต และเฉพาะตอนเราเป็นฆาตกร (ไม่ใช่ฆาตกรจะคืนขนาดเดิมให้)
+    --  - ตั้งให้โปร่งใสและทะลุได้ (CanCollide = false) กันตัวละครสะดุด
+    --  - ปิดปุ่ม/เปลี่ยนทีม/ตัวละครรีเซ็ต จะคืนค่าเดิมให้เอง
+    --  ครอบด้วย do...end เพื่อไม่ให้ตัวแปรเกินลิมิตของสคริปต์
+    --------------------------------------------------
+    do
+        local hitboxRunning = false
+        local hitboxSaved = {}   -- [Player] = { part, size, transparency, canCollide, massless }
+
+        local function hbRestore(plr)
+            local d = hitboxSaved[plr]
+            hitboxSaved[plr] = nil
+            if d and d.part and d.part.Parent then
+                pcall(function()
+                    d.part.Size = d.size
+                    d.part.Transparency = d.transparency
+                    d.part.CanCollide = d.canCollide
+                    d.part.Massless = d.massless
+                end)
+            end
+        end
+
+        local function hbRestoreAll()
+            for plr in pairs(hitboxSaved) do
+                hbRestore(plr)
+            end
+        end
+
+        local function hbApply(plr, size)
+            local char = plr.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if not hrp then return end
+
+            local d = hitboxSaved[plr]
+            if d and d.part ~= hrp then   -- ตัวละครใหม่ (รีสปอน) ล้างของเก่า
+                hitboxSaved[plr] = nil
+                d = nil
+            end
+            if not d then
+                hitboxSaved[plr] = {
+                    part = hrp,
+                    size = hrp.Size,
+                    transparency = hrp.Transparency,
+                    canCollide = hrp.CanCollide,
+                    massless = hrp.Massless,
+                }
+            end
+
+            local want = Vector3.new(size, size, size)
+            if hrp.Size ~= want then hrp.Size = want end
+            hrp.Transparency = 0.8
+            hrp.CanCollide = false
+            hrp.Massless = true
+        end
+
+        local function StartHitbox()
+            if hitboxRunning then return end
+            hitboxRunning = true
+
+            task.spawn(function()
+                local lp = Players.LocalPlayer
+                while Settings.Hitbox do
+                    local size = math.clamp(tonumber(Settings.HitboxSize) or 6, 1, 20)
+                    local iAmKiller = isKiller(lp)
+
+                    for _, p in ipairs(Players:GetPlayers()) do
+                        if p ~= lp then
+                            if iAmKiller and p:GetAttribute("TeamID") == "Survivor"
+                                and not p:GetAttribute("Escaped") then
+                                pcall(hbApply, p, size)
+                            else
+                                hbRestore(p)   -- ไม่ใช่เป้าหมาย / เราไม่ใช่ฆาตกร = คืนขนาดเดิม
+                            end
+                        end
+                    end
+
+                    -- เก็บกวาดคนที่ออกจากเกมไปแล้ว
+                    for plr in pairs(hitboxSaved) do
+                        if not plr.Parent then hitboxSaved[plr] = nil end
+                    end
+                    task.wait(0.2)
+                end
+                hbRestoreAll()
+                hitboxRunning = false
+            end)
+        end
+
+        MainTab:Toggle({
+            Title = "ฮิตบ็อกซ์",
+            Desc = "ขยาย hitbox ผู้รอดชีวิตให้ฟันถึงไกลขึ้น (เฉพาะฆาตกร) ปรับระยะที่สไลด์เดอร์ด้านล่าง",
+            Default = false,
+            Callback = function(state)
+                Settings.Hitbox = state
+                if state then
+                    StartHitbox()
+                end
+            end,
+        })
+    end
+
+    MainTab:Slider({
+        Title = "ขนาดฮิตบ็อกซ์",
+        Step = 1,
+        Value = { Min = 1, Max = 20, Default = 6 },
+        Callback = function(value)
+            Settings.HitboxSize = tonumber(value) or 6
+        end,
+    })
+
+    --------------------------------------------------
+    -- แท็บ "ภาพ"
+    --------------------------------------------------
+    VisualTab:Section({ Title = "เรื่องของ ESP" })
+
+    --------------------------------------------------
+    -- ผู้เล่นไฮไลท์ ESP: ไฮไลท์รอบตัวผู้เล่น "สีตามบทบาท" มองทะลุกำแพงได้
+    --  - บทบาทอ่านจาก Attribute "TeamID" ของผู้เล่น (เกมใช้ค่านี้แยกฆาตกร/ผู้รอดชีวิต)
+    --  - ฆาตกร = แดง / ผู้รอดชีวิต = เขียว / ผู้รอดชีวิตที่ล้มอยู่ = เหลือง
+    --  - คนที่ไม่ได้อยู่ในรอบ (ล็อบบี้/ผู้ชม) หรือหนีออกจากแมพแล้ว = เทา
+    --  - สีเปลี่ยนตามสถานะแบบเรียลไทม์ (ล้ม/ลุก/เปลี่ยนทีม) และตามตัวละครที่รีสปอน
+    --  - ปิดปุ่มแล้วไฮไลท์ทั้งหมดถูกลบ  ครอบด้วย do...end เพื่อไม่ให้ตัวแปรเกินลิมิต
+    --------------------------------------------------
+    do
+        local ROLE_COLORS = {
+            Killer   = Color3.fromRGB(255, 60, 60),
+            Survivor = Color3.fromRGB(60, 220, 120),
+            Downed   = Color3.fromRGB(255, 200, 40),
+            Other    = Color3.fromRGB(190, 190, 190),
+        }
+        local espRunning = false
+        local espFolder
+        local espHighlights = {}   -- [Player] = Highlight
+
+        local function espRoleOf(p)
+            local team = p:GetAttribute("TeamID") or (p.Team and p.Team.Name)
+            if team == "Killer" then return "Killer" end
+            if team == "Survivor" then
+                if p:GetAttribute("Escaped") then return "Other" end
+                if p:GetAttribute("Downed") then return "Downed" end
+                return "Survivor"
+            end
+            return "Other"
+        end
+
+        local function espGetFolder()
+            if espFolder and espFolder.Parent then return espFolder end
+            local folder = Instance.new("Folder")
+            folder.Name = "DragonRoleESP"
+            local ok = pcall(function()
+                folder.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+            end)
+            if not ok or not folder.Parent then
+                folder.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+            end
+            espFolder = folder
+            return folder
+        end
+
+        local function espClear(p)
+            local hl = espHighlights[p]
+            espHighlights[p] = nil
+            if hl then pcall(function() hl:Destroy() end) end
+        end
+
+        local function espClearAll()
+            for p in pairs(espHighlights) do
+                espClear(p)
+            end
+            if espFolder then
+                pcall(function() espFolder:Destroy() end)
+                espFolder = nil
+            end
+        end
+
+        local function StartPlayerESP()
+            if espRunning then return end
+            espRunning = true
+
+            task.spawn(function()
+                local lp = Players.LocalPlayer
+                while Settings.PlayerESP do
+                    for _, p in ipairs(Players:GetPlayers()) do
+                        if p ~= lp then
+                            local char = p.Character
+                            if char and char.Parent then
+                                local hl = espHighlights[p]
+                                if not hl or not hl.Parent then
+                                    hl = Instance.new("Highlight")
+                                    hl.Name = "RoleESP"
+                                    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                                    hl.FillTransparency = 0.55
+                                    hl.OutlineTransparency = 0
+                                    hl.Parent = espGetFolder()
+                                    espHighlights[p] = hl
+                                end
+                                if hl.Adornee ~= char then hl.Adornee = char end   -- ตัวละครใหม่ (รีสปอน)
+                                local color = ROLE_COLORS[espRoleOf(p)]
+                                hl.FillColor = color
+                                hl.OutlineColor = color
+                            else
+                                espClear(p)
+                            end
+                        end
+                    end
+
+                    -- เก็บกวาดคนที่ออกจากเกมไปแล้ว
+                    for p in pairs(espHighlights) do
+                        if not p.Parent then espClear(p) end
+                    end
+                    task.wait(0.25)
+                end
+                espClearAll()
+                espRunning = false
+            end)
+        end
+
+        VisualTab:Toggle({
+            Title = "ผู้เล่นไฮไลท์ ESP",
+            Desc = "ไฮไลท์ตามบทบาท: ฆาตกร=แดง ผู้รอดชีวิต=เขียว คนล้ม=เหลือง",
+            Default = false,
+            Callback = function(state)
+                Settings.PlayerESP = state
+                if state then
+                    StartPlayerESP()
+                end
+            end,
+        })
+    end
+
+    --------------------------------------------------
+    -- ชื่อผู้เล่น ESP: แสดงชื่อเหนือหัว "สีตามบทบาท" (มองทะลุกำแพง)
+    --  - บทบาทอ่านจาก Attribute "TeamID" เหมือนไฮไลท์ ESP
+    --  - ฆาตกร=แดง [ฆาตกร] / ผู้รอดชีวิต=เขียว [ผู้รอด] / คนล้ม=เหลือง [ล้ม] / อื่น ๆ=เทา
+    --  - ป้ายชื่อวางในที่ซ่อนของตัวรันสคริปต์ (ไม่ติดกับตัวละคร) ปิดปุ่มแล้วลบหมด
+    --------------------------------------------------
+    do
+        local NAME_COLORS = {
+            Killer   = Color3.fromRGB(255, 70, 70),
+            Survivor = Color3.fromRGB(70, 230, 130),
+            Downed   = Color3.fromRGB(255, 205, 50),
+            Other    = Color3.fromRGB(200, 200, 200),
+        }
+        local NAME_PREFIX = { Killer = "ฆาตกร", Survivor = "ผู้รอด", Downed = "ล้ม" }
+        local nameRunning = false
+        local nameFolder
+        local nameGuis = {}   -- [Player] = { gui, label }
+
+        local function nameRoleOf(p)
+            local team = p:GetAttribute("TeamID") or (p.Team and p.Team.Name)
+            if team == "Killer" then return "Killer" end
+            if team == "Survivor" then
+                if p:GetAttribute("Escaped") then return "Other" end
+                if p:GetAttribute("Downed") then return "Downed" end
+                return "Survivor"
+            end
+            return "Other"
+        end
+
+        local function nameGetFolder()
+            if nameFolder and nameFolder.Parent then return nameFolder end
+            local folder = Instance.new("Folder")
+            folder.Name = "DragonNameESP"
+            local ok = pcall(function()
+                folder.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+            end)
+            if not ok or not folder.Parent then
+                folder.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+            end
+            nameFolder = folder
+            return folder
+        end
+
+        local function nameMakeGui()
+            local gui = Instance.new("BillboardGui")
+            gui.Name = "RoleName"
+            gui.AlwaysOnTop = true
+            gui.Size = UDim2.fromOffset(180, 28)
+            gui.StudsOffset = Vector3.new(0, 3, 0)
+            gui.MaxDistance = 2000
+            local label = Instance.new("TextLabel")
+            label.Name = "Label"
+            label.BackgroundTransparency = 1
+            label.Size = UDim2.fromScale(1, 1)
+            label.Font = Enum.Font.SourceSansBold
+            label.TextSize = 18
+            label.TextStrokeTransparency = 0
+            label.Parent = gui
+            gui.Parent = nameGetFolder()
+            return { gui = gui, label = label }
+        end
+
+        local function nameClear(p)
+            local d = nameGuis[p]
+            nameGuis[p] = nil
+            if d and d.gui then pcall(function() d.gui:Destroy() end) end
+        end
+
+        local function nameClearAll()
+            for p in pairs(nameGuis) do
+                nameClear(p)
+            end
+            if nameFolder then
+                pcall(function() nameFolder:Destroy() end)
+                nameFolder = nil
+            end
+        end
+
+        local function StartNameESP()
+            if nameRunning then return end
+            nameRunning = true
+
+            task.spawn(function()
+                local lp = Players.LocalPlayer
+                while Settings.NameESP do
+                    for _, p in ipairs(Players:GetPlayers()) do
+                        if p ~= lp then
+                            local char = p.Character
+                            local adornee = char and (char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart"))
+                            if adornee then
+                                local d = nameGuis[p]
+                                if not d or not d.gui.Parent then
+                                    d = nameMakeGui()
+                                    nameGuis[p] = d
+                                end
+                                if d.gui.Adornee ~= adornee then d.gui.Adornee = adornee end
+                                local role = nameRoleOf(p)
+                                local prefix = NAME_PREFIX[role]
+                                d.label.Text = prefix and ("[" .. prefix .. "] " .. p.DisplayName) or p.DisplayName
+                                d.label.TextColor3 = NAME_COLORS[role]
+                            else
+                                nameClear(p)
+                            end
+                        end
+                    end
+
+                    for p in pairs(nameGuis) do
+                        if not p.Parent then nameClear(p) end
+                    end
+                    task.wait(0.25)
+                end
+                nameClearAll()
+                nameRunning = false
+            end)
+        end
+
+        VisualTab:Toggle({
+            Title = "ชื่อผู้เล่น อีเอสพี",
+            Desc = "แสดงชื่อผู้เล่นไว้เหนือศีรษะ สีตามบทบาท",
+            Default = false,
+            Callback = function(state)
+                Settings.NameESP = state
+                if state then
+                    StartNameESP()
+                end
+            end,
+        })
+    end
+
+    --------------------------------------------------
+    -- ออกจาก ESP: ไฮไลต์ประตูทางออกเป็น "สีขาว" มองทะลุกำแพง
+    --  - ทางออกคือโมเดลที่มีแท็ก "Exit" (เช็กซ้ำทุก 0.5 วิ เผื่อทางออกเพิ่งถูกสร้าง/ลบ)
+    --  - ปิดปุ่มแล้วไฮไลต์ถูกลบทั้งหมด
+    --------------------------------------------------
+    do
+        local exitRunning = false
+        local exitFolder
+        local exitHighlights = {}   -- [โมเดลทางออก] = Highlight
+
+        local function exitGetFolder()
+            if exitFolder and exitFolder.Parent then return exitFolder end
+            local folder = Instance.new("Folder")
+            folder.Name = "DragonExitESP"
+            local ok = pcall(function()
+                folder.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+            end)
+            if not ok or not folder.Parent then
+                folder.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+            end
+            exitFolder = folder
+            return folder
+        end
+
+        local function exitClear(exit)
+            local hl = exitHighlights[exit]
+            exitHighlights[exit] = nil
+            if hl then pcall(function() hl:Destroy() end) end
+        end
+
+        local function exitClearAll()
+            for exit in pairs(exitHighlights) do
+                exitClear(exit)
+            end
+            if exitFolder then
+                pcall(function() exitFolder:Destroy() end)
+                exitFolder = nil
+            end
+        end
+
+        local function StartExitESP()
+            if exitRunning then return end
+            exitRunning = true
+
+            task.spawn(function()
+                while Settings.ExitESP do
+                    for _, exit in ipairs(CollectionService:GetTagged("Exit")) do
+                        if exit:IsDescendantOf(workspace) then
+                            local hl = exitHighlights[exit]
+                            if not hl or not hl.Parent then
+                                hl = Instance.new("Highlight")
+                                hl.Name = "ExitESP"
+                                hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                                hl.FillColor = Color3.new(1, 1, 1)
+                                hl.OutlineColor = Color3.new(1, 1, 1)
+                                hl.FillTransparency = 0.45
+                                hl.OutlineTransparency = 0
+                                hl.Adornee = exit
+                                hl.Parent = exitGetFolder()
+                                exitHighlights[exit] = hl
+                            end
+                        end
+                    end
+
+                    -- เก็บกวาดทางออกที่ถูกลบไปแล้ว
+                    for exit in pairs(exitHighlights) do
+                        if not exit:IsDescendantOf(workspace) then exitClear(exit) end
+                    end
+                    task.wait(0.5)
+                end
+                exitClearAll()
+                exitRunning = false
+            end)
+        end
+
+        VisualTab:Toggle({
+            Title = "ออกจาก ESP",
+            Desc = "ไฮไลต์ประตูทางออกบนแผนที่เป็นสีขาว",
+            Default = false,
+            Callback = function(state)
+                Settings.ExitESP = state
+                if state then
+                    StartExitESP()
+                end
+            end,
+        })
+    end
+
+    --------------------------------------------------
+    -- ปล้น ESP: แสดงชื่อไอเทมที่เก็บได้ในแผนที่
+    --  - ของคือโมเดลแท็ก "Loot" มีพาร์ท "Border"  รหัสของอยู่ที่ Attribute "Loot" ของโมเดลแม่
+    --    (เช่น rusty_lantern) แล้วแปลงเป็นชื่อจากฐานข้อมูลของเกม ("Rusty Lantern")
+    --  - ป้ายวางในที่ซ่อนของตัวรันสคริปต์ ไม่ใส่ใน Border เพราะโค้ดเก็บของของเกมไปแก้ป้ายใน Border
+    --  - ของที่เก็บไปแล้วป้ายจะหายเอง  ปิดปุ่มแล้วลบหมด  (ฆาตกรจะไม่มีของให้เก็บ)
+    --------------------------------------------------
+    do
+        local lootEspRunning = false
+        local lootEspFolder
+        local lootEspGuis = {}   -- [โมเดลของ] = BillboardGui
+        local lootDb
+
+        local function lootEspName(id)
+            if not lootDb then
+                local ok, db = pcall(function()
+                    local load = game:GetService("ReplicatedStorage"):FindFirstChild("Load")
+                    return require(load)("Databases").Get("Loot")
+                end)
+                lootDb = (ok and type(db) == "table") and db or {}
+            end
+            if id == nil then return "ไอเทม" end
+            local entry = lootDb[id]
+            if type(entry) == "table" and entry.Name then
+                return tostring(entry.Name)
+            end
+            -- ไม่มีในฐานข้อมูล: แปลง rusty_lantern -> Rusty Lantern
+            local name = tostring(id):gsub("_", " ")
+            name = name:gsub("(%a)([%w]*)", function(a, b) return a:upper() .. b end)
+            return name
+        end
+
+        local function lootEspGetFolder()
+            if lootEspFolder and lootEspFolder.Parent then return lootEspFolder end
+            local folder = Instance.new("Folder")
+            folder.Name = "DragonLootESP"
+            local ok = pcall(function()
+                folder.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+            end)
+            if not ok or not folder.Parent then
+                folder.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+            end
+            lootEspFolder = folder
+            return folder
+        end
+
+        local function lootEspClear(loot)
+            local gui = lootEspGuis[loot]
+            lootEspGuis[loot] = nil
+            if gui then pcall(function() gui:Destroy() end) end
+        end
+
+        local function lootEspClearAll()
+            for loot in pairs(lootEspGuis) do
+                lootEspClear(loot)
+            end
+            if lootEspFolder then
+                pcall(function() lootEspFolder:Destroy() end)
+                lootEspFolder = nil
+            end
+        end
+
+        local function lootEspMake(loot, border)
+            local id = (loot.Parent and loot.Parent:GetAttribute("Loot")) or loot:GetAttribute("Loot")
+            local gui = Instance.new("BillboardGui")
+            gui.Name = "LootName"
+            gui.AlwaysOnTop = true
+            gui.Size = UDim2.fromOffset(160, 24)
+            gui.StudsOffset = Vector3.new(0, 2, 0)
+            gui.MaxDistance = 1500
+            gui.Adornee = border
+            local label = Instance.new("TextLabel")
+            label.Name = "Label"
+            label.BackgroundTransparency = 1
+            label.Size = UDim2.fromScale(1, 1)
+            label.Font = Enum.Font.SourceSansBold
+            label.TextSize = 16
+            label.TextColor3 = Color3.fromRGB(255, 235, 140)
+            label.TextStrokeTransparency = 0
+            label.Text = lootEspName(id)
+            label.Parent = gui
+            gui.Parent = lootEspGetFolder()
+            return gui
+        end
+
+        local function StartLootESP()
+            if lootEspRunning then return end
+            lootEspRunning = true
+
+            task.spawn(function()
+                while Settings.LootESP do
+                    for _, loot in ipairs(CollectionService:GetTagged("Loot")) do
+                        if loot:IsA("Model") and loot:IsDescendantOf(workspace) then
+                            local border = loot:FindFirstChild("Border")
+                            if border and border:IsA("BasePart") and not loot:GetAttribute("CollectedLocally") then
+                                local gui = lootEspGuis[loot]
+                                if not gui or not gui.Parent then
+                                    lootEspGuis[loot] = lootEspMake(loot, border)
+                                end
+                            else
+                                lootEspClear(loot)   -- เก็บไปแล้ว / ไม่มี Border
+                            end
+                        end
+                    end
+
+                    -- เก็บกวาดของที่หายไปจากแผนที่แล้ว
+                    for loot in pairs(lootEspGuis) do
+                        if not loot:IsDescendantOf(workspace) then lootEspClear(loot) end
+                    end
+                    task.wait(0.5)
+                end
+                lootEspClearAll()
+                lootEspRunning = false
+            end)
+        end
+
+        VisualTab:Toggle({
+            Title = "ปล้น ESP",
+            Desc = "แสดงชื่อไอเทมที่เก็บได้ในแผนที่",
+            Default = false,
+            Callback = function(state)
+                Settings.LootESP = state
+                if state then
+                    StartLootESP()
+                end
+            end,
+        })
+    end
+
+    --------------------------------------------------
+    -- สิ่งอื่น ๆ (ต่อจาก ESP)
+    --------------------------------------------------
+    VisualTab:Section({ Title = "สิ่งอื่น ๆ" })
+
+    -- ลบหมอก + ฟูลไบรท์: เกมตั้งค่าหมอก/แสงใหม่ทุกรอบ (ApplyLighting / TweenFog)
+    -- จึงต้องใช้ลูปล็อกค่าไว้ตลอด ไม่ใช่ตั้งค่าครั้งเดียว
+    local RunService = game:GetService("RunService")
+    local lightLoop
+    local hiddenEffects = {}   -- [Instance] = ค่าเดิม (คืนค่าตอนปิด)
+
+    local function lightingNeeded()
+        return Settings.NoFog or Settings.Fullbright
+    end
+
+    local function applyLightingFix()
+        if Settings.NoFog then
+            Lighting.FogStart = 0
+            Lighting.FogEnd = 9e9
+        end
+        if Settings.Fullbright then
+            Lighting.Brightness = 2
+            Lighting.ClockTime = 14
+            Lighting.GlobalShadows = false
+            Lighting.Ambient = Color3.new(1, 1, 1)
+            Lighting.OutdoorAmbient = Color3.new(1, 1, 1)
+        end
+        -- Atmosphere (หมอกแบบใหม่) และเอฟเฟกต์ที่ทำให้จอมืด/ขุ่น
+        for _, v in ipairs(Lighting:GetChildren()) do
+            if Settings.NoFog and v:IsA("Atmosphere") then
+                if hiddenEffects[v] == nil then hiddenEffects[v] = {"Density", v.Density, "fog"} end
+                v.Density = 0
+                v.Haze = 0
+            elseif Settings.Fullbright and (v:IsA("ColorCorrectionEffect") or v:IsA("BlurEffect") or v:IsA("DepthOfFieldEffect")) then
+                if hiddenEffects[v] == nil then hiddenEffects[v] = {"Enabled", v.Enabled, "bright"} end
+                v.Enabled = false
+            end
+        end
+    end
+
+    local function restoreLighting()
+        for inst, rec in pairs(hiddenEffects) do
+            local on = (rec[3] == "fog" and Settings.NoFog) or (rec[3] == "bright" and Settings.Fullbright)
+            if not on then
+                if inst.Parent then pcall(function() inst[rec[1]] = rec[2] end) end
+                hiddenEffects[inst] = nil
+            end
+        end
+        if not Settings.NoFog then
+            Lighting.FogStart = OriginalLighting.FogStart
+            Lighting.FogEnd = OriginalLighting.FogEnd
+        end
+        if not Settings.Fullbright then
+            Lighting.Brightness = OriginalLighting.Brightness
+            Lighting.ClockTime = OriginalLighting.ClockTime
+            Lighting.GlobalShadows = OriginalLighting.GlobalShadows
+            Lighting.Ambient = OriginalLighting.Ambient
+            Lighting.OutdoorAmbient = OriginalLighting.OutdoorAmbient
+        end
+    end
+
+    local function refreshLightLoop()
+        if lightLoop then lightLoop:Disconnect() lightLoop = nil end
+        restoreLighting()   -- คืนค่าของฟังก์ชันที่ถูกปิด
+        if lightingNeeded() then
+            applyLightingFix()
+            -- รันทุกเฟรม ทับค่าที่เกมตั้งกลับ (รวมตอนเกมทวีนหมอกด้วย)
+            lightLoop = RunService.RenderStepped:Connect(applyLightingFix)
+        end
+    end
+
+    VisualTab:Toggle({
+        Title = "ลบหมอก",
+        Desc = "ลบหมอกออกจากแผนที่",
+        Default = false,
+        Callback = function(state)
+            Settings.NoFog = state
+            refreshLightLoop()
+        end,
+    })
+
+    VisualTab:Toggle({
+        Title = "ฟูลไบรท์",
+        Desc = "ทำให้เกมสดใสเต็มที่",
+        Default = false,
+        Callback = function(state)
+            Settings.Fullbright = state
+            refreshLightLoop()
+        end,
+    })
+
+    --------------------------------------------------
+    -- ล็อก UI: ล็อกไม่ให้ลากเมนูเลื่อนตำแหน่ง / หยุดล็อก = ลากได้ตามเดิม
+    --------------------------------------------------
+    local uiLocked = false
+    local lockedPos
+    local lockConn
+    local resetting = false
+
+    local function setLock(on)
+        if on == uiLocked then return end
+        uiLocked = on
+
+        if lockConn then lockConn:Disconnect() lockConn = nil end
+
+        local main = findMainFrame(Window)
+        if on then
+            if main then
+                lockedPos = main.Position
+                -- ถ้ามีใครลากเมนู ให้ดึงกลับที่เดิมทันที
+                lockConn = main:GetPropertyChangedSignal("Position"):Connect(function()
+                    if resetting or not uiLocked then return end
+                    if main.Position ~= lockedPos then
+                        resetting = true
+                        main.Position = lockedPos
+                        resetting = false
+                    end
+                end)
+            end
+            pcall(function() Window:SetDraggable(false) end)   -- ถ้า WindUI รุ่นนี้รองรับ
+        else
+            pcall(function() Window:SetDraggable(true) end)
+        end
+        pcall(function()
+            WindUI:Notify({
+                Title = "DRAGON HUB",
+                Content = on and "ล็อก UI แล้ว" or "หยุดล็อก UI แล้ว",
+                Duration = 2,
+            })
+        end)
+    end
+
+    pcall(function()
+        InfoTab:Section({ Title = "ล็อก UI" })
+
+        InfoTab:Button({
+            Title = "ล็อก UI",
+            Desc = "ล็อกเมนูไว้ที่ตำแหน่งนี้ ลากไม่ได้",
+            Callback = function() setLock(true) end,
+        })
+
+        InfoTab:Button({
+            Title = "หยุดล็อก",
+            Desc = "ปลดล็อก ลากเมนูได้ตามเดิม",
+            Callback = function() setLock(false) end,
+        })
+    end)
+
+    --------------------------------------------------
+    -- กันโดนเตะ (Anti-Kick) — ส่วนนี้ใช้ร่วมกับสวิตช์ "กันโดนดีด" ด้านล่าง
+    --  - ดักคำสั่งดีดฝั่งไคลเอนต์: LocalPlayer:Kick() และ game:Shutdown()
+    --    ที่สคริปต์ป้องกันโกงของเกมเรียกใช้ในเครื่องเรา
+    --  - ติดตั้งฮุคแค่ครั้งเดียว แล้วเปิด/ปิดด้วยสวิตช์ (ปิด = ปล่อยผ่านตามปกติ)
+    --  - ข้อจำกัด: ถ้าเซิร์ฟเวอร์ดีดเอง (Player:Kick ฝั่งเซิร์ฟเวอร์) หรือเน็ตหลุด
+    --    ฝั่งเราป้องกันไม่ได้
+    --------------------------------------------------
+    local LocalPlayer = Players.LocalPlayer
+    local antiKickOn = false
+    local antiKickHooked = false
+    local antiKickBlocked = 0
+    local antiKickToggle
+
+    local function antiKickNotify(text)
+        pcall(function()
+            WindUI:Notify({ Title = "DRAGON HUB", Content = text, Duration = 2 })
+        end)
+    end
+
+    local function installAntiKick()
+        if antiKickHooked then return true end
+        local hooked = false
+
+        -- 1) ดักการเรียกแบบ player:Kick(...) / game:Shutdown()
+        if hookmetamethod and getnamecallmethod and newcclosure then
+            local ok = pcall(function()
+                local oldNamecall
+                oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+                    if antiKickOn then
+                        local method = getnamecallmethod()
+                        if typeof(method) == "string" then
+                            method = method:lower()
+                            if (self == LocalPlayer and method == "kick")
+                                or (self == game and method == "shutdown") then
+                                antiKickBlocked = antiKickBlocked + 1
+                                return
+                            end
+                        end
+                    end
+                    return oldNamecall(self, ...)
+                end))
+            end)
+            hooked = hooked or ok
+        end
+
+        -- 2) ดักการเรียกตรงแบบ LocalPlayer.Kick(LocalPlayer, ...)
+        if hookfunction and newcclosure then
+            local ok = pcall(function()
+                local oldKick
+                oldKick = hookfunction(LocalPlayer.Kick, newcclosure(function(self, ...)
+                    if antiKickOn and self == LocalPlayer then
+                        antiKickBlocked = antiKickBlocked + 1
+                        return
+                    end
+                    return oldKick(self, ...)
+                end))
+            end)
+            hooked = hooked or ok
+        end
+
+        antiKickHooked = hooked
+        return hooked
+    end
+
+    --------------------------------------------------
+    -- กันโดนดีด (ส่วนกันโดนเหวี่ยงออกแมพ / Anti-Fling)
+    --  อาการ: มีคนวิ่งชน/หมุนตัวใส่แล้วเหวี่ยงเราลอยออกนอกแมพ
+    --  วิธีกัน:
+    --   1) ปิดการชนของตัวผู้เล่นคนอื่นทุกเฟรมก่อนฟิสิกส์คำนวณ (ชนแล้วทะลุ ไม่โดนเหวี่ยง)
+    --   2) ถ้าความเร็ว/แรงหมุนของเราสูงผิดปกติ หรือตกลงไปใต้แมพ
+    --      ให้ล้างความเร็วแล้วดึงกลับตำแหน่งปลอดภัยเมื่อไม่กี่ครู่ก่อน
+    --------------------------------------------------
+    local flingConns = {}
+    local flingOriginalCollide = setmetatable({}, { __mode = "k" })
+    local flingSafeNow, flingSafePrev
+    local flingLastSave = 0
+    local FLING_SPEED = 180   -- ความเร็วเกินนี้ถือว่าโดนเหวี่ยง (studs/วินาที)
+    local FLING_SPIN  = 60    -- แรงหมุนเกินนี้ถือว่าโดนเหวี่ยง
+
+    local function noCollideOthers()
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and p.Character then
+                for _, part in ipairs(p.Character:GetChildren()) do
+                    if part:IsA("BasePart") and part.CanCollide then
+                        flingOriginalCollide[part] = true
+                        part.CanCollide = false
+                    end
+                end
+            end
+        end
+    end
+
+    local function flingGuard()
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not root or not hum or hum.Health <= 0 then return end
+
+        local lin = root.AssemblyLinearVelocity.Magnitude
+        local ang = root.AssemblyAngularVelocity.Magnitude
+        local lowest = workspace.FallenPartsDestroyHeight + 120
+        if lin > FLING_SPEED or ang > FLING_SPIN or root.Position.Y < lowest then
+            root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+            root.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+            local target = flingSafePrev or flingSafeNow
+            if target then root.CFrame = target end
+            return
+        end
+
+        -- จำตำแหน่งปลอดภัยทุก 0.4 วิ (ใช้ค่าก่อนหน้า 1 รอบ กันเก็บตำแหน่งตอนเพิ่งโดนชน)
+        local now = os.clock()
+        if now - flingLastSave > 0.4 then
+            flingLastSave = now
+            flingSafePrev = flingSafeNow
+            flingSafeNow = root.CFrame
+        end
+    end
+
+    local function stopAntiFling()
+        for _, c in ipairs(flingConns) do c:Disconnect() end
+        flingConns = {}
+        for part in pairs(flingOriginalCollide) do
+            if part.Parent then part.CanCollide = true end
+        end
+        flingOriginalCollide = setmetatable({}, { __mode = "k" })
+    end
+
+    local function startAntiFling()
+        stopAntiFling()
+        flingSafeNow, flingSafePrev = nil, nil
+        table.insert(flingConns, RunService.Stepped:Connect(noCollideOthers))
+        table.insert(flingConns, RunService.Heartbeat:Connect(flingGuard))
+        table.insert(flingConns, LocalPlayer.CharacterAdded:Connect(function()
+            flingSafeNow, flingSafePrev = nil, nil
+        end))
+    end
+
+    pcall(function()
+        InfoTab:Section({ Title = "กันโดนดีด" })
+
+        antiKickToggle = InfoTab:Toggle({
+            Title = "กันโดนดีด",
+            Desc = "กันโดนเหวี่ยง/ดีดออกนอกแมพ และกันโดนเตะออกจากเกมฝั่งเครื่องเรา",
+            Default = false,
+            Callback = function(state)
+                antiKickOn = state
+                if state then
+                    installAntiKick()   -- ถ้าตัวรันสคริปต์ไม่รองรับก็ข้าม ส่วนกันเหวี่ยงยังทำงาน
+                    startAntiFling()
+                    antiKickNotify("เปิดกันโดนดีดแล้ว")
+                else
+                    stopAntiFling()
+                    antiKickNotify("ปิดกันโดนดีดแล้ว")
+                end
+            end,
+        })
+    end)
+
+    --------------------------------------------------
+    -- แท็บ "ชุดแต่งตัว": ใส่ไอเท็มด้วยไอดี (เห็นเฉพาะในเครื่องเรา)
+    --  - ใส่ไอดีแล้วกด Enter/ปุ่ม ใส่เลย ใส่ได้ทันที
+    --  - ใส่ได้หลายไอดี คั่นด้วยเว้นวรรค ขึ้นบรรทัดใหม่ หรือคอมมา
+    --  ครอบด้วย do...end เพื่อไม่ให้ตัวแปรเกินลิมิตของสคริปต์
+    --------------------------------------------------
+    do
+        local InsertService      = game:GetService("InsertService")
+        local AssetService       = game:GetService("AssetService")
+        local MarketplaceService = game:GetService("MarketplaceService")
+        local idText = ""
+        local busy = false
+
+        local BODY_PROPS = {
+            [17] = "Head", [79] = "Head", [27] = "Torso", [28] = "RightArm",
+            [29] = "LeftArm", [30] = "LeftLeg", [31] = "RightLeg",
+            [11] = "Shirt", [12] = "Pants", [2] = "GraphicTShirt", [18] = "Face",
+        }
+        local CLASSIC = { [11] = "Shirt", [12] = "Pants", [2] = "ShirtGraphic" }
+
+        local function outfitNotify(text)
+            pcall(function()
+                WindUI:Notify({ Title = "DRAGON HUB", Content = text, Duration = 3 })
+            end)
+        end
+
+        local function getHumanoid()
+            local char = Players.LocalPlayer.Character
+            return char and char:FindFirstChildOfClass("Humanoid")
+        end
+
+        -- โหลดโมเดลจากไอดี: LoadAsset ก่อน ถ้าไม่ได้ใช้ GetObjects
+        local function loadModel(id)
+            local ok, model = pcall(function() return InsertService:LoadAsset(id) end)
+            if ok and model then return model end
+            local ok2, objs = pcall(function() return game:GetObjects("rbxassetid://" .. id) end)
+            if ok2 and objs and objs[1] then
+                local holder = Instance.new("Model")
+                for _, o in ipairs(objs) do o.Parent = holder end
+                return holder
+            end
+            return nil
+        end
+
+        -- ใส่ไอเท็ม 1 ชิ้น คืนค่า true หรือ false + เหตุผล
+        local function wearAsset(id)
+            local hum = getHumanoid()
+            if not hum then return false, "ไม่พบตัวละคร" end
+
+            local okInfo, info = pcall(function()
+                return MarketplaceService:GetProductInfo(id, Enum.InfoType.Asset)
+            end)
+            local typeId = okInfo and info and info.AssetTypeId
+
+            -- ส่วนร่างกาย / เสื้อ / กางเกง / หน้า
+            local prop = typeId and BODY_PROPS[typeId]
+            if prop then
+                local okD, desc = pcall(function() return hum:GetAppliedDescription() end)
+                if okD and desc then
+                    desc[prop] = id
+                    if pcall(function() hum:ApplyDescription(desc) end) then return true, nil, "body" end
+                end
+                local cls = CLASSIC[typeId]
+                if cls then
+                    local m = loadModel(id)
+                    local item = m and m:FindFirstChildWhichIsA(cls, true)
+                    local char = Players.LocalPlayer.Character
+                    if item and char then
+                        for _, old in ipairs(char:GetChildren()) do
+                            if old:IsA(cls) then old:Destroy() end
+                        end
+                        item.Parent = char
+                        pcall(function() m:Destroy() end)
+                        return true, item
+                    end
+                    if m then pcall(function() m:Destroy() end) end
+                end
+                return false, "ประเภท " .. tostring(typeId) .. " เกมไม่ให้เปลี่ยน"
+            end
+
+            -- แอ็กเซสซอรี่ / เสื้อผ้าเลเยอร์
+            local model = loadModel(id)
+            local acc = model and model:FindFirstChildWhichIsA("Accessory", true)
+            if acc then
+                acc.Parent = nil
+                local char = Players.LocalPlayer.Character
+                local okAdd = pcall(function() hum:AddAccessory(acc) end)
+                pcall(function() model:Destroy() end)
+                if not okAdd then
+                    pcall(function() acc.Parent = char end)
+                end
+                -- เช็กว่าติดตัวจริงไหม ถ้าไม่ติด (ไม่มี weld) ให้ติดเองด้วยมือ
+                task.wait(0.15)
+                local handle = acc:FindFirstChild("Handle")
+                if not (char and acc:IsDescendantOf(char) and handle) then
+                    return false, "ไอเท็มหลุดออกจากตัว (เกมลบทิ้ง)"
+                end
+                local welded = handle:FindFirstChildWhichIsA("Weld", true)
+                    or handle:FindFirstChildWhichIsA("WeldConstraint", true)
+                if not welded then
+                    local att = handle:FindFirstChildOfClass("Attachment")
+                    local target
+                    if att then
+                        for _, d in ipairs(char:GetDescendants()) do
+                            if d:IsA("Attachment") and d.Name == att.Name and d.Parent ~= handle then
+                                target = d
+                                break
+                            end
+                        end
+                    end
+                    if att and target then
+                        pcall(function()
+                            handle.Anchored = false
+                            local w = Instance.new("Weld")
+                            w.Name = "AccessoryWeld"
+                            w.Part0 = target.Parent
+                            w.Part1 = handle
+                            w.C0 = target.CFrame
+                            w.C1 = att.CFrame
+                            w.Parent = handle
+                        end)
+                    else
+                        return false, "ไม่มีจุดติดบนตัว (อาจเป็นเสื้อผ้าเลเยอร์ที่ตัวละครนี้ไม่รองรับ)"
+                    end
+                end
+                pcall(function() handle.Transparency = 0 end)
+                return true, acc
+            end
+            if model then pcall(function() model:Destroy() end) end
+
+            -- ลองเป็นบันเดิล
+            local okB, details = pcall(function() return AssetService:GetBundleDetailsAsync(id) end)
+            if okB and details then
+                for _, item in ipairs(details.Items or {}) do
+                    if item.Type == "UserOutfit" then
+                        local okO, d = pcall(function()
+                            return Players:GetHumanoidDescriptionFromOutfitId(item.Id)
+                        end)
+                        if okO and d and pcall(function() hum:ApplyDescription(d) end) then
+                            return true, nil, "body"
+                        end
+                    end
+                end
+                return false, "ใส่บันเดิลไม่ได้"
+            end
+            return false, "ไม่พบไอดีนี้"
+        end
+
+        -- จำชุดที่ใส่สำเร็จไว้ เพื่อใส่ซ้ำเมื่อตาย/เกิดใหม่/ของหลุด
+        local wornIds, wornObjs, wornKind = {}, {}, {}
+        local keepOn = true
+
+        local function remember(id, obj, kind)
+            if not table.find(wornIds, id) then table.insert(wornIds, id) end
+            wornObjs[id] = obj
+            wornKind[id] = kind
+        end
+
+        local function wearAll(textOverride)
+            if busy then return end
+            local ids = {}
+            local source = type(textOverride) == "string" and textOverride or idText
+            for num in tostring(source):gmatch("%d+") do
+                table.insert(ids, tonumber(num))
+            end
+            if #ids == 0 then
+                outfitNotify("กรุณาใส่ไอดีก่อน")
+                return
+            end
+            busy = true
+            local okCount, fails = 0, {}
+            local okRun, errRun = pcall(function()
+                for _, id in ipairs(ids) do
+                    local good, why, kind = wearAsset(id)
+                    if good then
+                        okCount += 1
+                        remember(id, typeof(why) == "Instance" and why or nil, kind)
+                    else
+                        table.insert(fails, id .. " (" .. tostring(why) .. ")")
+                    end
+                    task.wait(0.2)
+                end
+            end)
+            busy = false
+            if not okRun then
+                table.insert(fails, "error: " .. tostring(errRun))
+            end
+            if #fails == 0 then
+                outfitNotify("ใส่แล้ว " .. okCount .. " ชิ้น")
+            else
+                outfitNotify("ใส่ได้ " .. okCount .. " ชิ้น ไม่ได้: " .. table.concat(fails, ", "))
+            end
+        end
+
+        -- ใส่ชุดที่จำไว้กลับมา
+        --   onlyMissing = false : ใส่ใหม่ทั้งหมด (ใช้ตอนเกิดใหม่)
+        --   onlyMissing = true  : ใส่เฉพาะชิ้นที่หลุดออกจากตัว
+        local restoring = false
+        local function restoreWorn(onlyMissing)
+            if restoring or busy or not keepOn or #wornIds == 0 then return nil end
+            local char = Players.LocalPlayer.Character
+            local hum = getHumanoid()
+            if not char or not hum or hum.Health <= 0 then return nil end
+            local okN, tryN = 0, 0
+            restoring = true
+            pcall(function()
+            -- ส่วนร่างกาย/บันเดิลต้องมาก่อน ไม่งั้น ApplyDescription จะล้างแอ็กเซสซอรี่ที่เพิ่มไว้
+            for pass = 1, 2 do
+                for _, id in ipairs(wornIds) do
+                    local isBody = wornKind[id] == "body"
+                    if (pass == 1) == isBody then
+                        local obj = wornObjs[id]
+                        local missing = (not obj) or (not obj.Parent) or (not obj:IsDescendantOf(char))
+                        if (not onlyMissing and true) or (onlyMissing and obj ~= nil and missing) then
+                            tryN += 1
+                            local good, ret = wearAsset(id)
+                            if good then
+                                okN += 1
+                                wornObjs[id] = typeof(ret) == "Instance" and ret or nil
+                            end
+                            task.wait(0.15)
+                        end
+                    end
+                end
+            end
+            end)
+            restoring = false
+            return okN, tryN
+        end
+
+        -- เกิดใหม่หลังตาย: รอเกมโหลดหน้าตาตัวละครเสร็จ แล้วใส่ชุดกลับให้ + เช็กซ้ำหลายรอบ
+        Players.LocalPlayer.CharacterAdded:Connect(function(char)
+            if not keepOn or #wornIds == 0 then return end
+            task.spawn(function()
+                local lp = Players.LocalPlayer
+                char:WaitForChild("Humanoid", 10)
+                char:WaitForChild("HumanoidRootPart", 10)
+                local loaded = false
+                local conn = lp.CharacterAppearanceLoaded:Connect(function() loaded = true end)
+                local waited = 0
+                while not loaded and waited < 3 do
+                    task.wait(0.2)
+                    waited += 0.2
+                end
+                conn:Disconnect()
+                task.wait(0.3)
+                if lp.Character ~= char then return end
+                outfitNotify("เกิดใหม่แล้ว กำลังใส่ชุดกลับ...")
+                local okN, tryN = restoreWorn(false)
+                if okN then
+                    outfitNotify("ใส่ชุดกลับแล้ว " .. okN .. "/" .. tryN .. " ชิ้น")
+                else
+                    outfitNotify("ใส่ชุดกลับไม่ได้ (ระบบกำลังทำงานอยู่ หรือตัวละครยังไม่พร้อม)")
+                end
+                -- เผื่อเกมใส่ชุดทับ/ลบของทีหลัง ลองเช็กของที่หายอีก 3 รอบ
+                for _, delay in ipairs({ 1.5, 2, 3 }) do
+                    task.wait(delay)
+                    if lp.Character ~= char then return end
+                    restoreWorn(true)
+                end
+            end)
+        end)
+
+        -- ตัวเฝ้า: ถ้าของหลุดจากตัวระหว่างเล่น ใส่กลับให้ทุก 2 วินาที
+        task.spawn(function()
+            while true do
+                task.wait(2)
+                pcall(restoreWorn, true)
+            end
+        end)
+
+        OutfitTab:Section({ Title = "ใส่ไอเท็มด้วยไอดี" })
+
+        OutfitTab:Input({
+            Title = "ไอดี",
+            Desc = "ใส่ไอดีแล้วกด Enter ใส่ทันที (หลายไอดีคั่นด้วยเว้นวรรค)",
+            Placeholder = "ID",
+            Callback = function(text)
+                text = tostring(text or "")
+                if text == idText then return end   -- กันใส่ซ้ำเมื่อข้อความไม่เปลี่ยน
+                idText = text
+                if idText:find("%d") then
+                    task.spawn(wearAll)
+                end
+            end,
+        })
+
+        OutfitTab:Button({
+            Title = "ใส่เลย",
+            Desc = "ใส่ไอดีที่กรอกไว้อีกครั้ง",
+            Callback = function()
+                task.spawn(wearAll)
+            end,
+        })
+
+        OutfitTab:Section({ Title = "กันชุดหาย" })
+
+        OutfitTab:Toggle({
+            Title = "ใส่ชุดซ้ำอัตโนมัติ",
+            Desc = "ตายหรือเกิดใหม่แล้วใส่ชุดกลับให้ และใส่ใหม่ถ้าของหลุดจากตัว",
+            Default = true,
+            Callback = function(state)
+                keepOn = state
+            end,
+        })
+
+        OutfitTab:Button({
+            Title = "ล้างชุดที่จำไว้",
+            Desc = "ลืมชุดที่ใส่ไว้ จะไม่ใส่ซ้ำให้อีก (ของที่ติดตัวอยู่ไม่ถูกถอด)",
+            Callback = function()
+                wornIds, wornObjs, wornKind = {}, {}, {}
+                outfitNotify("ล้างชุดที่จำไว้แล้ว")
+            end,
+        })
+
+        --------------------------------------------------
+        -- ระบบบันทึกชุด: ตั้งชื่อ + เก็บไอดีไว้ในไฟล์ DRAGON_outfits.json
+        --------------------------------------------------
+        local HttpService = game:GetService("HttpService")
+        local SAVE_FILE = "DRAGON_outfits.json"
+        local savedOutfits = {}     -- [ชื่อ] = "ไอดี ไอดี ไอดี"
+        local nameText = ""
+        local selectedName = nil
+
+        pcall(function()
+            if isfile and isfile(SAVE_FILE) then
+                local data = HttpService:JSONDecode(readfile(SAVE_FILE))
+                if type(data) == "table" then savedOutfits = data end
+            end
+        end)
+
+        local function persistOutfits()
+            local ok = pcall(function()
+                writefile(SAVE_FILE, HttpService:JSONEncode(savedOutfits))
+            end)
+            return ok
+        end
+
+        local function outfitNames()
+            local names = {}
+            for name in pairs(savedOutfits) do table.insert(names, name) end
+            table.sort(names)
+            return names
+        end
+
+        local EMPTY_LABEL = "(ยังไม่มีชุดที่บันทึก)"
+        local function dropdownValues()
+            local names = outfitNames()
+            if #names == 0 then names = { EMPTY_LABEL } end
+            return names
+        end
+
+        OutfitTab:Section({ Title = "บันทึกชุด" })
+
+        OutfitTab:Input({
+            Title = "ชื่อชุด",
+            Desc = "ตั้งชื่อให้ชุดที่จะบันทึก (ชื่อซ้ำจะทับของเดิม)",
+            Placeholder = "เช่น เจ้าหญิงไดโน",
+            Callback = function(text)
+                nameText = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+            end,
+        })
+
+        local savedDropdown
+
+        local function refreshDropdown(selectName)
+            local values = dropdownValues()
+            selectedName = selectName or values[1]
+            if selectedName == EMPTY_LABEL then selectedName = nil end
+            pcall(function() savedDropdown:Refresh(values) end)
+            pcall(function() savedDropdown:Select(selectedName or values[1]) end)
+        end
+
+        OutfitTab:Button({
+            Title = "บันทึกชุด",
+            Desc = "เก็บไอดีที่กรอกไว้ในช่อง \"ไอดี\" ด้านบน ไว้ใต้ชื่อนี้",
+            Callback = function()
+                local ids = {}
+                for num in tostring(idText):gmatch("%d+") do table.insert(ids, num) end
+                if #ids == 0 then
+                    outfitNotify("ยังไม่มีไอดีให้บันทึก ใส่ไอดีในช่อง ไอดี ก่อน")
+                    return
+                end
+                local name = nameText
+                if name == "" then
+                    local n = #outfitNames() + 1
+                    name = "ชุด " .. n
+                    while savedOutfits[name] do n += 1; name = "ชุด " .. n end
+                end
+                local existed = savedOutfits[name] ~= nil
+                savedOutfits[name] = table.concat(ids, " ")
+                local okSave = persistOutfits()
+                refreshDropdown(name)
+                outfitNotify((existed and "อัปเดตชุด " or "บันทึกชุด ") .. name
+                    .. " (" .. #ids .. " ไอดี)"
+                    .. (okSave and "" or " | เก็บในไฟล์ไม่ได้ จะหายเมื่อปิดสคริปต์"))
+            end,
+        })
+
+        OutfitTab:Section({ Title = "ชุดที่บันทึกไว้" })
+
+        local initial = dropdownValues()
+        selectedName = (initial[1] ~= EMPTY_LABEL) and initial[1] or nil
+        savedDropdown = OutfitTab:Dropdown({
+            Title = "เลือกชุด",
+            Desc = "เลือกชุดที่เคยบันทึกไว้",
+            Values = initial,
+            Value = initial[1],
+            Callback = function(option)
+                if type(option) == "table" then option = option.Title or option[1] end
+                if option == EMPTY_LABEL then option = nil end
+                selectedName = option
+            end,
+        })
+
+        OutfitTab:Button({
+            Title = "ใส่ชุดที่เลือก",
+            Desc = "ใส่ไอดีทั้งหมดของชุดที่เลือกไว้",
+            Callback = function()
+                local ids = selectedName and savedOutfits[selectedName]
+                if not ids then
+                    outfitNotify("ยังไม่ได้เลือกชุด")
+                    return
+                end
+                task.spawn(wearAll, ids)
+            end,
+        })
+
+        OutfitTab:Button({
+            Title = "ลบชุดที่เลือก",
+            Desc = "ลบชุดที่เลือกออกจากรายการที่บันทึกไว้",
+            Callback = function()
+                if not (selectedName and savedOutfits[selectedName]) then
+                    outfitNotify("ยังไม่ได้เลือกชุด")
+                    return
+                end
+                local gone = selectedName
+                savedOutfits[gone] = nil
+                persistOutfits()
+                refreshDropdown(nil)
+                outfitNotify("ลบชุด " .. gone .. " แล้ว")
+            end,
+        })
+    end
+end
+
+--------------------------------------------------
+-- ตัวช่วยสร้าง UI
+--------------------------------------------------
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+local function corner(obj, r)
+    new("UICorner", { CornerRadius = UDim.new(0, r) }, obj)
+end
+
+local function stroke(obj, color, thick, transp)
+    return new("UIStroke", {
+        Color = color, Thickness = thick, Transparency = transp or 0,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, obj)
+end
+
+--------------------------------------------------
+-- หน้าจอคีย์
+--------------------------------------------------
+local gui = new("ScreenGui", {
+    Name = "DRAGON_KeySystem",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, (gethui and gethui()) or game:GetService("CoreGui"))
+
+-- เบลอฉากเกมด้านหลัง
+local blur = new("BlurEffect", { Size = 0 }, Lighting)
+TweenService:Create(blur, TweenInfo.new(0.4), { Size = 20 }):Play()
+
+-- พื้นหลังมืด
+local bg = new("Frame", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundColor3 = Color3.fromRGB(10, 10, 12),
+    BackgroundTransparency = 0.25,
+    BorderSizePixel = 0,
+}, gui)
+
+-- ลายพู่กันเฉียงตกแต่งพื้นหลัง
+local strokes = {
+    { 0.10, 0.20, 0.55, 0.06, -25, 0.88 },
+    { 0.70, 0.15, 0.50, 0.05, -25, 0.90 },
+    { 0.05, 0.80, 0.45, 0.05, -25, 0.90 },
+    { 0.75, 0.85, 0.55, 0.06, -25, 0.88 },
+}
+for _, s in ipairs(strokes) do
+    local f = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(s[1], s[2]),
+        Size = UDim2.fromScale(s[3], s[4]),
+        Rotation = s[5],
+        BackgroundColor3 = Color3.fromRGB(200, 200, 200),
+        BackgroundTransparency = s[6],
+        BorderSizePixel = 0,
+    }, bg)
+    new("UIGradient", {
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 1),
+            NumberSequenceKeypoint.new(0.5, 0),
+            NumberSequenceKeypoint.new(1, 1),
+        }),
+    }, f)
+end
+
+-- กล่องหลัก
+local PANEL_W, PANEL_H = 620, 232
+local panel = new("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(PANEL_W, PANEL_H),
+    BackgroundColor3 = Color3.fromRGB(6, 6, 8),
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
+}, bg)
+corner(panel, 22)
+local panelStroke = stroke(panel, Color3.fromRGB(220, 220, 220), 1.5, 0.35)
+
+-- ย่อขนาดอัตโนมัติบนจอเล็ก (มือถือ)
+local scale = new("UIScale", {}, panel)
+local function updateScale()
+    local vp = camera.ViewportSize
+    scale.Scale = math.min(1, (vp.X - 30) / PANEL_W, (vp.Y - 30) / PANEL_H)
+end
+updateScale()
+camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale)
+
+-- รูปอนิเมะด้านซ้าย (จางหายไปทางขวา)
+local art = new("ImageLabel", {
+    Size = UDim2.new(0, 330, 1, 0),
+    BackgroundTransparency = 1,
+    ScaleType = Enum.ScaleType.Crop,
+    Image = loadImage(IMAGE_URL) or "",
+    ImageColor3 = Color3.fromRGB(235, 235, 235),
+}, panel)
+new("UIGradient", {
+    Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0),
+        NumberSequenceKeypoint.new(0.7, 0),
+        NumberSequenceKeypoint.new(1, 1),
+    }),
+}, art)
+
+-- เส้นเฉียงตกแต่งมุมขวาบนในกล่อง
+for i, y in ipairs({ -10, 30 }) do
+    local line = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(1, -60 - i * 20, 0, y),
+        Size = UDim2.fromOffset(220, 2),
+        Rotation = -30,
+        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+        BackgroundTransparency = 0.75,
+        BorderSizePixel = 0,
+    }, panel)
+    new("UIGradient", {
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 1),
+            NumberSequenceKeypoint.new(0.5, 0.2),
+            NumberSequenceKeypoint.new(1, 1),
+        }),
+    }, line)
+end
+
+-- โซนด้านขวา
+local right = new("Frame", {
+    Position = UDim2.fromOffset(330, 0),
+    Size = UDim2.new(1, -330 - 26, 1, 0),
+    BackgroundTransparency = 1,
+}, panel)
+
+-- ไอคอนโล่ + หัวข้อ
+new("TextLabel", {
+    Position = UDim2.fromOffset(0, 28),
+    Size = UDim2.fromOffset(40, 40),
+    BackgroundTransparency = 1,
+    Text = "🛡",
+    TextSize = 30,
+    TextColor3 = Color3.fromRGB(255, 255, 255),
+    Font = Enum.Font.GothamBold,
+}, right)
+
+new("TextLabel", {
+    Position = UDim2.fromOffset(48, 26),
+    Size = UDim2.new(1, -48, 0, 28),
+    BackgroundTransparency = 1,
+    Text = "Key Verification",
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextSize = 24,
+    TextColor3 = Color3.fromRGB(255, 255, 255),
+    Font = Enum.Font.GothamMedium,
+}, right)
+
+new("TextLabel", {
+    Position = UDim2.fromOffset(48, 54),
+    Size = UDim2.new(1, -48, 0, 18),
+    BackgroundTransparency = 1,
+    Text = "กรุณากรอกคีย์เพื่อเข้าใช้งาน",
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextSize = 14,
+    TextColor3 = Color3.fromRGB(190, 190, 190),
+    Font = Enum.Font.Gotham,
+}, right)
+
+-- ช่องใส่คีย์
+local keyFrame = new("Frame", {
+    Position = UDim2.fromOffset(0, 88),
+    Size = UDim2.new(1, 0, 0, 50),
+    BackgroundColor3 = Color3.fromRGB(14, 14, 16),
+    BorderSizePixel = 0,
+}, right)
+corner(keyFrame, 14)
+local keyStroke = stroke(keyFrame, Color3.fromRGB(255, 255, 255), 1, 0.85)
+
+new("TextLabel", {
+    Position = UDim2.fromOffset(14, 0),
+    Size = UDim2.new(0, 28, 1, 0),
+    BackgroundTransparency = 1,
+    Text = "🔑",
+    TextSize = 18,
+    TextColor3 = Color3.fromRGB(200, 200, 200),
+    Font = Enum.Font.Gotham,
+}, keyFrame)
+
+local box = new("TextBox", {
+    Position = UDim2.fromOffset(52, 0),
+    Size = UDim2.new(1, -64, 1, 0),
+    BackgroundTransparency = 1,
+    Text = "",
+    PlaceholderText = "Enter Key",
+    PlaceholderColor3 = Color3.fromRGB(130, 130, 130),
+    TextColor3 = Color3.fromRGB(255, 255, 255),
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextSize = 17,
+    Font = Enum.Font.Gotham,
+    ClearTextOnFocus = false,
+}, keyFrame)
+
+box.Focused:Connect(function()
+    TweenService:Create(keyStroke, TweenInfo.new(0.2), { Transparency = 0.5 }):Play()
+end)
+box.FocusLost:Connect(function()
+    TweenService:Create(keyStroke, TweenInfo.new(0.2), { Transparency = 0.85 }):Play()
+end)
+
+-- ปุ่ม Exit / Submit
+local function makeButton(text, icon, pos, size, color)
+    local b = new("TextButton", {
+        Position = pos,
+        Size = size,
+        BackgroundColor3 = color,
+        BorderSizePixel = 0,
+        Text = "",
+        AutoButtonColor = false,
+    }, right)
+    corner(b, 14)
+    stroke(b, Color3.fromRGB(255, 255, 255), 1, 0.88)
+
+    new("TextLabel", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Text = icon .. "   " .. text,
+        TextSize = 17,
+        TextColor3 = Color3.fromRGB(255, 255, 255),
+        Font = Enum.Font.GothamBold,
+    }, b)
+
+    local base = color
+    b.MouseEnter:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.15), {
+            BackgroundColor3 = base:Lerp(Color3.new(1, 1, 1), 0.08),
+        }):Play()
+    end)
+    b.MouseLeave:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.15), { BackgroundColor3 = base }):Play()
+    end)
+    return b
+end
+
+local exitBtn = makeButton("Exit", "⇥",
+    UDim2.fromOffset(0, 152), UDim2.new(0.46, 0, 0, 46), Color3.fromRGB(14, 14, 16))
+local submitBtn = makeButton("Submit", "→",
+    UDim2.new(0.54, 0, 0, 152), UDim2.new(0.46, 0, 0, 46), Color3.fromRGB(70, 70, 72))
+
+-- ข้อความแจ้งผล
+local status = new("TextLabel", {
+    Position = UDim2.fromOffset(0, 202),
+    Size = UDim2.new(1, 0, 0, 20),
+    BackgroundTransparency = 1,
+    Text = "",
+    TextSize = 13,
+    TextColor3 = Color3.fromRGB(255, 100, 100),
+    Font = Enum.Font.Gotham,
+}, right)
+
+--------------------------------------------------
+-- เปิด/ปิดหน้าจอคีย์
+--------------------------------------------------
+panel.Size = UDim2.fromOffset(PANEL_W * 0.9, PANEL_H * 0.9)
+TweenService:Create(panel, TweenInfo.new(0.35, Enum.EasingStyle.Back), {
+    Size = UDim2.fromOffset(PANEL_W, PANEL_H),
+}):Play()
+
+local function closeKeyScreen()
+    TweenService:Create(blur, TweenInfo.new(0.3), { Size = 0 }):Play()
+    TweenService:Create(bg, TweenInfo.new(0.3), { BackgroundTransparency = 1 }):Play()
+    TweenService:Create(panel, TweenInfo.new(0.3), { Size = UDim2.fromOffset(0, 0) }):Play()
+    task.wait(0.32)
+    blur:Destroy()
+    gui:Destroy()
+end
+
+--------------------------------------------------
+-- ตรวจคีย์
+--------------------------------------------------
+local busy = false
+
+local function shake()
+    local orig = panel.Position
+    for i = 1, 6 do
+        panel.Position = orig + UDim2.fromOffset((i % 2 == 0) and 7 or -7, 0)
+        task.wait(0.035)
+    end
+    panel.Position = orig
+end
+
+local function checkKey()
+    if busy then return end
+    local input = (box.Text or ""):gsub("%s+", "")
+
+    if input == CORRECT_KEY then
+        busy = true
+        status.TextColor3 = Color3.fromRGB(120, 255, 150)
+        status.Text = "✔ คีย์ถูกต้อง กำลังเข้าสู่ระบบ..."
+        panelStroke.Color = Color3.fromRGB(120, 255, 150)
+        task.wait(0.8)
+        closeKeyScreen()
+        LoadMainUI()
+    else
+        status.TextColor3 = Color3.fromRGB(255, 100, 100)
+        status.Text = "✖ คีย์ไม่ถูกต้อง ลองใหม่อีกครั้ง"
+        box.Text = ""
+        task.spawn(shake)
+    end
+end
+
+submitBtn.MouseButton1Click:Connect(checkKey)
+box.FocusLost:Connect(function(enterPressed)
+    if enterPressed then checkKey() end
+end)
+exitBtn.MouseButton1Click:Connect(function()
+    if busy then return end
+    busy = true
+    closeKeyScreen()
+end)
